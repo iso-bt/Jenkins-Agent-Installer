@@ -222,6 +222,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.RegularExpressions;
 
 public class JenkinsAgentTlsProbe {
     public bool Trusted;
@@ -311,9 +312,11 @@ public static class JenkinsAgentTls {
         }
     }
 
-    // WebSocket el sikismasi: sadece durum satiri ve basliklar okunur, baglanti hemen kapatilir.
+    // WebSocket on kontrolu: durum satiri, basliklar ve govdenin ilk 1 KB'i okunur, baglanti kapatilir.
+    // X-Remoting-Capability bilerek gecersiz (dummy): Jenkins ad ve secret'i kontrol eder, sonra capability'yi
+    // ayristiramayip 500 doner. Upgrade ve oturum olmaz, calisan agent etkilenmez.
     // trustMode: Windows (normal dogrulama), Pinned (pinnedSha256 ile), Insecure (dogrulama yok).
-    public static string WebSocketHandshake(string url, string nodeName, string secret, string capability, string trustMode, string pinnedSha256) {
+    public static string ProbeWebSocket(string url, string nodeName, string secret, string trustMode, string pinnedSha256) {
         // Baslik enjeksiyonu: kontrol karakteri (CR, LF dahil) iceren deger istege yazilmaz.
         foreach (char c in nodeName + secret) {
             if (Char.IsControl(c)) throw new ArgumentException("Node adi veya secret kontrol karakteri iceremez.");
@@ -342,8 +345,8 @@ public static class JenkinsAgentTls {
                 "Host: " + uri.Authority + "\r\n" +
                 "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
                 "Sec-WebSocket-Key: " + Convert.ToBase64String(key) + "\r\nSec-WebSocket-Version: 13\r\n" +
-                "Node-Name: " + nodeName + "\r\nSecret: " + secret + "\r\n" +
-                "X-Remoting-Capability: " + capability + "\r\n\r\n";
+                "Node-Name: " + nodeName + "\r\nSecret-Key: " + secret + "\r\n" +
+                "X-Remoting-Capability: dummy\r\n\r\n";
             byte[] data = Encoding.ASCII.GetBytes(request);
             stream.Write(data, 0, data.Length);
             stream.Flush();
@@ -352,6 +355,24 @@ public static class JenkinsAgentTls {
             while (response.Length < 16384 && (b = stream.ReadByte()) >= 0) {
                 response.Append((char)b);
                 if (response.Length >= 4 && response.ToString(response.Length - 4, 4) == "\r\n\r\n") break;
+            }
+            // 101 beklenmez (capability gecersiz); gelirse baglanti hemen kapanir, govde okunmaz.
+            string head = response.ToString();
+            if (!Regex.IsMatch(head, @"^HTTP/\d(?:\.\d)?\s+101")) {
+                // Govdenin basi teshis icin okunur; Content-Length yoksa (chunked, keep-alive) toplam 3 sn'de durur.
+                long remaining = 1024, length;
+                Match header = Regex.Match(head, @"(?im)^Content-Length:\s*(\d+)");
+                if (header.Success && long.TryParse(header.Groups[1].Value, out length)) remaining = Math.Min(length, remaining);
+                DateTime deadline = DateTime.UtcNow.AddSeconds(3);
+                try {
+                    while (remaining-- > 0) {
+                        int left = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+                        if (left <= 0) break;
+                        client.ReceiveTimeout = left;
+                        if ((b = stream.ReadByte()) < 0) break;
+                        response.Append((char)b);
+                    }
+                } catch (IOException) { }
             }
             stream.Dispose();
             return response.ToString();
@@ -363,7 +384,7 @@ public static class JenkinsAgentTls {
 function Initialize-TlsHelper {
     if (-not ('JenkinsAgentTls' -as [type])) { Add-Type -TypeDefinition $TlsHelperSource -IgnoreWarnings -WarningAction SilentlyContinue }
     # Add-Type bir oturumda tipi yeniden tanimlayamaz; eski surumden kalan tipte yeni metotlar yoktur.
-    if (-not [JenkinsAgentTls].GetMethod('WebSocketHandshake')) {
+    if (-not [JenkinsAgentTls].GetMethod('ProbeWebSocket')) {
         throw 'Bu PowerShell oturumunda scriptin eski bir surumu yuklu. Yeni bir PowerShell penceresinde tekrar calistirin.'
     }
 }
@@ -548,46 +569,49 @@ function Get-TrustArgument([string] $TrustMode, [string] $TrustStore, [string] $
     return @{ Java = $windows; Agent = @() }
 }
 
-# agent.jar'in /wsagents/ isteginde gonderdigi baslik: on ek + Java serilestirilmis hudson.remoting.Capability (mask 0x1FE).
-$RemotingCapability = '<===[JENKINS REMOTING CAPACITY]===>rO0ABXNyABpodWRzb24ucmVtb3RpbmcuQ2FwYWJpbGl0eQAAAAAAAAABAgABSgAEbWFza3hwAAAAAAAAAf4='
-
-function Get-WebSocketCheckResult([string] $Response) {
-    # Ham yanittan (durum satiri + basliklar) sonuc ve cozum onerisi uretir.
+function Get-WebSocketCheckResult([string] $Response, [string] $Secret) {
+    # Ham yaniti (durum satiri, basliklar, govdenin basi) yorumlar. Secret govdede yansirsa maskelenir.
+    # Kind: Ok | Secret | Node | Headers | NotJenkins | Other. Secret ve Node'da ad ve secret yeniden sorulur.
     $code = 0
     if ($Response -match '^HTTP/\d(?:\.\d)?\s+(\d{3})') { $code = [int] $Matches[1] }
-    $proxyHint = "Araya giren proxy (IIS, nginx, F5 vb.) WebSocket'i gecirmiyor olabilir: /wsagents/ icin Upgrade ve Connection basliklari iletilmeli. Jenkins URL'sini de kontrol edin."
-    if ($code -eq 101) {
-        if ($Response -match '(?im)^X-Remoting-Capability:') { return @{ Ok = $true; Code = $code; Message = 'WebSocket on kontrolu basarili (101).' } }
-        return @{ Ok = $false; Code = $code; Message = "101 geldi ama X-Remoting-Capability basligi yok; proxy basliklari siliyor. $proxyHint" }
-    }
-    if ($code -in 401, 403) {
-        return @{ Ok = $false; Code = $code; Message = "Jenkins baglantiyi reddetti ($code): secret veya node adi yanlis ya da bu node'a baska bir agent zaten bagli. Jenkins > Nodes sayfasindaki secret'i ve node adini kontrol edin." }
-    }
-    if ($code -eq 0) { return @{ Ok = $false; Code = $code; Message = "Gecerli bir HTTP yaniti alinamadi. $proxyHint" } }
-    if ($code -eq 404) { return @{ Ok = $false; Code = $code; Message = "WebSocket istegi kabul edilmedi (404). Bu adla bir node Jenkins'te yok ya da: $proxyHint" } }
-    if (($code -in 400, 502) -or ($Response -match '(?im)^Content-Type:\s*text/html')) {
-        return @{ Ok = $false; Code = $code; Message = "WebSocket istegi kabul edilmedi ($code). $proxyHint" }
-    }
-    return @{ Ok = $false; Code = $code; Message = "Beklenmeyen yanit kodu: $code." }
+    $parts = "$Response" -split "`r`n`r`n", 2
+    $fromJenkins = $parts[0] -match '(?im)^X-Jenkins:'
+    $body = ''
+    if ($parts.Count -gt 1) { $body = $parts[1] }
+    if ($Secret) { $body = $body.Replace($Secret, '***') }
+    $summary = (($body -replace '<[^>]*>', ' ') -replace '\s+', ' ').Trim()
+    if ($summary.Length -gt 200) { $summary = $summary.Substring(0, 200) + '...' }
+    if ($summary) { $summary = " Yanit: $summary" }
+    $notJenkins = "Istek Jenkins'e ulasmadi: araya giren proxy (IIS, nginx, F5 vb.) ya da Jenkins URL'si sorunlu. /wsagents/ icin Upgrade ve Connection basliklari iletilmeli."
+    $kind = 'Other'; $message = "Beklenmeyen yanit ($code).$summary"
+    if ($code -eq 0) { $kind = 'NotJenkins'; $message = "Gecerli bir HTTP yaniti alinamadi. $notJenkins" }
+    elseif ($code -eq 101) { $kind = 'Ok'; $message = 'Jenkins WebSocket baglantisini kabul etti (101); baglanti hemen kapatildi.' }
+    elseif ($code -eq 400 -and $body -match 'no such agent') { $kind = 'Node'; $message = "Jenkins bu adla bir node bulamadi (400 no such agent): node adi yanlis ya da node'un launch method'u inbound degil." }
+    elseif ($code -eq 400 -and $body -match 'only for use from agent\.jar') { $kind = 'Headers'; $message = "Istek basliklari Jenkins'e ulasmadi (400). Araya giren proxy Node-Name, Secret-Key ve X-Remoting-Capability basliklarini siliyor olabilir." }
+    elseif ($code -eq 403) { $kind = 'Secret'; $message = "Jenkins secret'i reddetti (403). Jenkins > Nodes > <node> sayfasindaki secret'i kontrol edin." }
+    elseif (-not $fromJenkins) { $kind = 'NotJenkins'; $message = "Yanit Jenkins'ten gelmedi ($code, X-Jenkins basligi yok). $notJenkins$summary" }
+    elseif ($code -eq 500) { $kind = 'Ok'; $message = "Jenkins ad ve secret'i kabul etti ($code)." }
+    return @{ Ok = ($kind -eq 'Ok'); Code = $code; Kind = $kind; Message = $message }
 }
 
 function Test-AgentWebSocket([string] $Url, [string] $Name, [string] $SecretText, $Trust) {
-    # 101 gelirse baglanti hemen kapanir; Jenkins kanal kurulumunu tamamlayamaz, node online olmaz.
-    # Jenkins bagli node'a ikinci baglantiyi reddeder (403). Secret ekrana/loga yazilmaz.
+    # Gecersiz capability ile istek: Jenkins oturum acmaz, node online olmaz. Secret ekrana/loga yazilmaz.
     Initialize-TlsHelper
     $pin = ''
     if ($Trust.Mode -eq 'Pinned') { $pin = [JenkinsAgentTls]::GetSha256($Trust.Certificate) }
     try {
-        $response = [JenkinsAgentTls]::WebSocketHandshake($Url + 'wsagents/', $Name, $SecretText, $RemotingCapability, $Trust.Mode, $pin)
-        return (Get-WebSocketCheckResult $response)
+        $response = [JenkinsAgentTls]::ProbeWebSocket($Url + 'wsagents/', $Name, $SecretText, $Trust.Mode, $pin)
+        return (Get-WebSocketCheckResult $response $SecretText)
     } catch {
-        return @{ Ok = $false; Code = 0; Message = "WebSocket on kontrolu yapilamadi: $($_.Exception.GetBaseException().Message)" }
+        return @{ Ok = $false; Code = 0; Kind = 'Other'; Message = "WebSocket on kontrolu yapilamadi: $($_.Exception.GetBaseException().Message)" }
     }
 }
 
 function Test-IsNodeAgentRunning([string] $Name) {
-    return (@(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe'" |
-        Where-Object { Test-IsNodeAgentCommandLine $_.CommandLine $Name }).Count -gt 0)
+    # Node bagliyken Jenkins dogru secret'a da 403 doner; bu makinede agent calisiyorsa secret dogrulanamaz.
+    if (@(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe'" | Where-Object { Test-IsNodeAgentCommandLine $_.CommandLine $Name }).Count -gt 0) { return $true }
+    $task = Get-ScheduledTask -TaskPath '\' -TaskName (Get-TaskName $Name) -ErrorAction SilentlyContinue
+    return ([bool] $task -and "$($task.State)" -eq 'Running')
 }
 
 function Install-Temurin([int] $Version, [string] $JavaRoot, $Identity) {
@@ -1225,8 +1249,8 @@ function Read-SecretValue([string] $SecretPath, [switch] $AskNew) {
 }
 
 function Read-CheckedNodeSecret([string] $Url, [string] $Name, [string] $SecretPath, $Trust) {
-    # Secret alininca WebSocket on kontrolu yapilir. 401/403'te ad ve secret tekrar sorulur; proxy
-    # kaynakli hatalar kurulumu durdurmaz. Donus: @{ Name; Secret } (Secret $null: mevcut dosya).
+    # Secret alininca WebSocket on kontrolu yapilir. Secret yanlis (403) ya da node yoksa ad ve secret
+    # tekrar sorulur; proxy kaynakli hatalar kurulumu durdurmaz. Donus: @{ Name; Secret } (Secret $null: mevcut dosya).
     $askNew = $false
     for ($attempt = 1; ; $attempt++) {
         $secretValue = Read-SecretValue $SecretPath -AskNew:$askNew
@@ -1238,20 +1262,18 @@ function Read-CheckedNodeSecret([string] $Url, [string] $Name, [string] $SecretP
             Write-Ok $result.Message
             return $value
         }
-        if ($result.Code -notin 401, 403) {
+        if ($result.Kind -notin 'Secret', 'Node') {
             Write-Warn "UYARI: $($result.Message)"
             if (-not (Confirm-Choice 'Yine de devam edilsin mi?' $true)) { throw 'Kurulum iptal edildi. Hicbir gorev ya da agent degistirilmedi.' }
             return $value
         }
-        # Calisan agent node'a bagliyken Jenkins ikinci baglantiyi da 403 ile reddeder; secret dogru olabilir.
-        if (Test-IsNodeAgentRunning $Name) {
-            Write-Warn "Jenkins baglantiyi reddetti ($($result.Code)). Bu node icin calisan bir agent var; node zaten bagli oldugu icin secret simdi dogrulanamiyor. Kurulum devam ediyor."
+        if ($result.Kind -eq 'Secret' -and (Test-IsNodeAgentRunning $Name)) {
+            Write-Warn "Jenkins 403 dondu ama bu node'un agent'i bu makinede calisiyor; agent su an bagli olabilir, secret bu durumda dogrulanamaz. Kurulum devam ediyor."
             return $value
         }
-        $reason = "secret ya da node adi yanlis, ya da bu node baska bir makineden zaten bagli ($($result.Code))"
-        Write-Warn "Jenkins baglantiyi reddetti: $reason."
+        Write-Warn $result.Message
         if ($NonInteractive -or $attempt -ge $MaxInputAttempts) {
-            throw "Jenkins baglantiyi reddetti: $reason. Jenkins > Nodes sayfasindaki ad ve secret'i ve node'un baglantisini kontrol edin. Hicbir gorev ya da agent degistirilmedi."
+            throw "$($result.Message) Hicbir gorev ya da agent degistirilmedi."
         }
         if (-not (Confirm-Choice 'Node adi ve secret yeniden girilsin mi? (Hayir: yine de devam et)' $true)) {
             Write-Warn 'Secret dogrulanamadan devam ediliyor.'
@@ -1382,7 +1404,6 @@ function Invoke-Install {
     $javaExe = Get-JavaExe -JavaRoot (Join-Path $installPath 'java') -Identity $identity
 
     Write-Step 6 'Secret ve Jenkins baglanti kontrolu'
-    # Eski agent henuz calisiyor; 403 yorumlanirken bu dikkate alinir (Read-CheckedNodeSecret).
     $secretPath = Join-Path $installPath 'secret.txt'
     $node = Read-CheckedNodeSecret -Url $url -Name $name -SecretPath $secretPath -Trust $trust
     $name = $node.Name

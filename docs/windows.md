@@ -444,21 +444,29 @@ kalırsa Jenkins aynı node için ikinci bağlantıyı reddeder.
 
 ### 7.1.2 WebSocket ön kontrolü
 
-Secret alındıktan hemen sonra (6/8) script `<JenkinsUrl>/wsagents/` adresine, agent'ın göndereceği başlıklarla
-(`Node-Name`, `Secret`, `X-Remoting-Capability`) bir WebSocket isteği atar. Seçilen sertifika modu aynen
-kullanılır: sabitlenmiş parmak izi ya da kapalı kontrol. Secret ekrana ve loga yazılmaz.
+Secret alındıktan hemen sonra (6/8) script `<JenkinsUrl>/wsagents/` adresine bir WebSocket isteği atar.
+İstekte `Node-Name`, `Secret-Key`, `Upgrade`, `Connection`, `Sec-WebSocket-Version: 13` ve rastgele bir
+`Sec-WebSocket-Key` bulunur. Seçilen sertifika modu aynen kullanılır: sabitlenmiş parmak izi ya da kapalı
+kontrol. Secret ekrana ve loga yazılmaz, yanıt gövdesinde geri dönerse `***` ile maskelenir.
 
-101 dönerse bağlantı hemen kapatılır. Jenkins kanal kurulumunu bitiremediği için node online görünmez; Jenkins
-logunda kısa bir bağlantı hatası kaydı kalabilir. Ön kontrol eski agent henüz çalışırken yapılır ve bağlı bir
-agent'ı düşürmez. Node zaten bağlıysa Jenkins 403 döner. Bu yüzden 403 geldiğinde bu makinede node için çalışan
-bir java süreci varsa script secret'in yanlış olduğunu söylemez; secret o an doğrulanamaz, kurulum devam eder.
+`X-Remoting-Capability` başlığı bilerek geçersiz gönderilir (`dummy`). Jenkins önce node adına ve secret'a
+bakar, ikisi de doğruysa capability'yi ayrıştırmaya çalışır ve 500 döner. Upgrade olmaz, oturum açılmaz.
+Bu yüzden ön kontrol sahada çalışan agent'ı etkilemez.
+Script yanıt gövdesinin ilk 1 KB'ını okur ve teşhiste kullanır.
 
 | Sonuç | Anlamı |
 | --- | --- |
-| 101 | WebSocket yolu çalışıyor. |
-| 401, 403 | Secret ya da node adı yanlış, ya da bu node başka bir makineden zaten bağlı. Çalışan yerel agent yoksa `Node adi ve secret yeniden girilsin mi?` sorulur; Evet ad ve secret'i yeniden sorar (en fazla 3 kez), Hayır doğrulamadan devam eder. `-NonInteractive` ile kurulum durur. |
-| 400, 404, 502 ya da HTML sayfası | Proxy WebSocket'i geçirmiyor (`Upgrade` ve `Connection` başlıkları iletilmeli) ya da URL yanlış. 404 node'un Jenkins'te tanımlı olmadığını da gösterebilir. Uyarı yazılır ve `Yine de devam edilsin mi?` sorulur; `-NonInteractive` ile sormadan devam edilir. |
-| 101 ama `X-Remoting-Capability` yok | Araya giren proxy başlıkları siliyor. Sahada görülen `Did not receive X-Remoting-Capability header` hatasının sebebi budur. |
+| 500 ve `X-Jenkins` başlığı var | Jenkins ad ve secret'ı kabul etti. Beklenen sonuç budur. |
+| 101 | Kabul edildi. Beklenmez; gelirse bağlantı hemen kapatılır. |
+| 403 | Secret yanlış. Node zaten bağlıyken Jenkins doğru secret'a da 403 dönebilir. Bu makinede node'un java süreci ya da `JenkinsAgent-<ad>` görevi çalışıyorsa script "agent şu an bağlı olabilir, secret doğrulanamaz" uyarısı verir, yeniden sormadan devam eder. |
+| 400, gövdede `no such agent` | Bu adla bir node Jenkins'te yok ya da node'un launch method'u inbound değil. |
+| 400, gövdede `only for use from agent.jar` | İstek başlıkları Jenkins'e ulaşmadı. Araya giren proxy `Node-Name`, `Secret-Key` ya da `X-Remoting-Capability` başlığını siliyor olabilir. Sahada görülen 400'ün nedeni buydu. |
+| `X-Jenkins` başlığı olmayan yanıt | İstek Jenkins'e ulaşmadı. IIS ya da nginx hata sayfası, 502 gibi yanıtlar proxy ya da URL sorununa işaret eder. `Upgrade` ve `Connection` başlıkları iletilmeli. |
+| Diğer | Kod ve gövdenin kısa bir özeti gösterilir. |
+
+Bu durum dışında 403 ya da `no such agent` gelirse `Node adi ve secret yeniden girilsin mi?` sorulur. Evet ad ve secret'ı
+yeniden sorar (en fazla 3 kez), Hayır doğrulamadan devam eder. `-NonInteractive` ile kurulum durur. Diğer
+hatalarda uyarı yazılır ve `Yine de devam edilsin mi?` sorulur; `-NonInteractive` ile sormadan devam edilir.
 
 Ön kontrol hiçbir şeyi değiştirmez. Script art arda çalıştırılabilir:
 görev yenisiyle değiştirilir, aynı sertifika sabitliyse yeniden sorulmaz, truststore baştan yazılır.
@@ -756,9 +764,9 @@ URL testi Jenkins'e bağlanır ve sertifikayı Windows deposuna göre kontrol ed
 
 Hesap testi parolayı görevin kullandığı oturum türüyle (batch) dener. `svc.jenkins` gibi öneksiz bir ad Windows'un bulduğu tam ada (`HOST\svc.jenkins` ya da `CORP\svc.jenkins`) çevrilir ve alana yazılır. Aynı ad hem yerelde hem domain'de varsa bu da belirtilir. Parola doğru ama hesapta "Log on as a batch job" hakkı yoksa sonuç turuncudur, kuruluma engel olmaz.
 
-WebSocket testi `<url>/wsagents/` adresine agent'ın gönderdiği isteğin aynısını, seçili sertifika moduyla yollar. 101 yanıtı secret ile node adının doğru olduğunu gösterir. 401 ya da 403 secret veya node adının yanlış olduğunu gösterir. Araya giren proxy `Upgrade` ve `Connection` başlıklarını iletmiyorsa yanıt çoğunlukla 400 ya da 502 olur; 404 de aynı nedenden gelebilir. Node zaten bağlıysa Jenkins ikinci bağlantıyı reddeder. Yanıtta bu neden yazıyorsa ya da bu makinede aynı node için çalışan bir agent varsa test bunu söyler ve sonucu turuncu gösterir.
+WebSocket testi `<url>/wsagents/` adresine konsol scriptiyle aynı isteği, seçili sertifika moduyla yollar ve sonucu aynı tabloya göre yorumlar ([7.1.2](#712-websocket-ön-kontrolü)). 500 ve `X-Jenkins` başlığı ad ile secret'ın doğru olduğunu gösterir, sonuç yeşil olur. 403 ya da `no such agent` kırmızıdır ve `Kur` düğmesini açmaz; 403 gelip bu makinede node'un agent'ı çalışıyorsa sonuç turuncudur. Başlıkların silinmesi, Jenkins'e ulaşmayan yanıtlar ve beklenmeyen kodlar turuncu gösterilir.
 
-`Kur` düğmesi üç test de geçince açılır. Proxy uyarısı varsa kurulumdan önce ayrıca onay istenir. Kurulum başlamadan yapılacak işlerin listesi gösterilir. Bu kurulumun dışında başlatılmış bir agent süreci varsa her biri için ayrı ayrı durdurulsun mu diye sorulur; varsayılan Hayır'dır. Bu kurulumun kendi `agent.jar`'ını kullanan süreç sormadan durdurulur.
+`Kur` düğmesi üç test de geçince açılır. WebSocket testi turuncuysa kurulumdan önce ayrıca onay istenir. Kurulum başlamadan yapılacak işlerin listesi gösterilir. Bu kurulumun dışında başlatılmış bir agent süreci varsa her biri için ayrı ayrı durdurulsun mu diye sorulur; varsayılan Hayır'dır. Bu kurulumun kendi `agent.jar`'ını kullanan süreç sormadan durdurulur.
 
 Var olan görev silinmez. Kurulum süresince devre dışı kalır, sonunda aynı adla yerinde yeniden kaydedilir. Arada bir adım başarısız olursa eski görev yeniden açılır ve kırmızı hata gösterilir. Başarı mesajı yalnızca bütün adımlar bittiğinde çıkar.
 

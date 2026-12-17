@@ -60,23 +60,58 @@ while ($GuiSync.Queue.TryDequeue([ref] $line)) { $logged += $line }
 Assert-True 'runspace hatasi Ok=false' { (-not $job.Ok) -and $job.Error -match 'Gecersiz Jenkins URL' }
 Assert-True 'runspace hatasi loga yazilir' { ($logged -join "`n") -match 'HATA.*Gecersiz Jenkins URL' }
 
-# WebSocket yaniti
-$cap = "HTTP/1.1 101 Switching Protocols`r`nUpgrade: websocket`r`nX-Remoting-Capability: abc`r`n`r`n"
-Assert-True 'ws 101 ok'              { (Get-WebSocketCheckResult $cap).Level -eq 'Ok' }
-Assert-True 'ws 101 basliksiz proxy' { (Get-WebSocketCheckResult "HTTP/1.1 101 Switching Protocols`r`n`r`n").Level -eq 'Proxy' }
-Assert-True 'ws 403 fail'            { (Get-WebSocketCheckResult "HTTP/1.1 403 Forbidden`r`n`r`n").Level -eq 'Fail' }
-Assert-True 'ws 401 fail'            { (Get-WebSocketCheckResult "HTTP/1.1 401 Unauthorized`r`n`r`n").Level -eq 'Fail' }
-Assert-True 'ws 403 + yerel agent warn' { (Get-WebSocketCheckResult "HTTP/1.1 403 Forbidden`r`n`r`n" @(1234)).Level -eq 'Warn' }
-Assert-True 'ws 403 yerel PID mesajda'  { (Get-WebSocketCheckResult "HTTP/1.1 403 Forbidden`r`n`r`n" @(1234)).Message -match '1234' }
-Assert-True 'ws already connected warn' {
-    (Get-WebSocketCheckResult "HTTP/1.1 403 Forbidden`r`nContent-Type: text/html`r`nContent-Length: 60`r`n`r`n<html>build-01 is already connected to this controller</html>").Level -eq 'Warn'
+# WebSocket testi: Jenkins 2.580.3'te olculen kod ve govde kombinasyonlari, sahte sunucu uzerinden
+Initialize-GuiHelper
+$J = "X-Jenkins: 2.580.3`r`n"
+$wsCases = @(
+    @{ Name = '403 + calisan agent warn'; Reply = "HTTP/1.1 403 Forbidden`r`nContent-Length: 0`r`n`r`n"; Level = 'Warn'; Match = 'dogrulanamaz'; Running = $true }
+    @{ Name = '500 + X-Jenkins ok';   Reply = "HTTP/1.1 500 Server Error`r`n${J}Content-Length: 20`r`n`r`njava.io.IOException!"; Level = 'Ok' }
+    @{ Name = '101 ok';               Reply = "HTTP/1.1 101 Switching Protocols`r`nUpgrade: websocket`r`n`r`nKALAN"; Level = 'Ok' }
+    @{ Name = '403 secret fail';      Reply = "HTTP/1.1 403 Forbidden`r`n${J}Content-Length: 0`r`n`r`n"; Level = 'Fail'; Match = 'secret' }
+    @{ Name = '400 no such agent fail'; Reply = "HTTP/1.1 400 Bad Request`r`n${J}Content-Length: 14`r`n`r`nno such agent`n"; Level = 'Fail'; Match = 'inbound' }
+    @{ Name = '400 baslik yok proxy'; Reply = "HTTP/1.1 400 Bad Request`r`n${J}`r`nThis endpoint is only for use from agent.jar in WebSocket mode"; Level = 'Proxy'; Match = 'basliklar' }
+    @{ Name = '502 nginx proxy';      Reply = "HTTP/1.1 502 Bad Gateway`r`nServer: nginx`r`nContent-Length: 39`r`n`r`n<html><h1>502 Bad Gateway</h1></html>.."; Level = 'Proxy'; Match = "Jenkins'ten gelmedi.*502 Bad Gateway" }
+    @{ Name = '500 X-Jenkins yok proxy'; Reply = "HTTP/1.1 500 Server Error`r`nContent-Length: 5`r`n`r`nhata!"; Level = 'Proxy'; Match = 'X-Jenkins' }
+    @{ Name = 'diger kod ve ozet, secret maskeli'; Reply = "HTTP/1.1 409 Conflict`r`n${J}Content-Length: 17`r`n`r`nbad key s3cr3t ok"; Level = 'Proxy'; Match = '409.*bad key \*\*\* ok' }
+)
+$listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$port = $listener.LocalEndpoint.Port
+$serverPs = [powershell]::Create().AddScript({
+    param($Listener, $Replies)
+    $requests = @()
+    foreach ($reply in $Replies) {
+        $server = $Listener.AcceptTcpClient()
+        $server.ReceiveTimeout = 10000
+        $reader = New-Object IO.StreamReader($server.GetStream())
+        $lines = @()
+        while (($line = $reader.ReadLine())) { $lines += $line }
+        $requests += ,$lines
+        $bytes = [Text.Encoding]::ASCII.GetBytes($reply)
+        $server.GetStream().Write($bytes, 0, $bytes.Length)
+        Start-Sleep -Milliseconds 300
+        $server.Close()
+    }
+    return ,$requests
+}).AddArgument($listener).AddArgument([string[]] @($wsCases | ForEach-Object { $_.Reply }))
+$serverRun = $serverPs.BeginInvoke()
+try {
+    $wsResults = @(foreach ($case in $wsCases) {
+        $script:AgentRunning = [bool] $case.Running
+        & { function Test-IsNodeAgentRunning { $script:AgentRunning }; Invoke-WebSocketCheck "http://127.0.0.1:$port/" 'build-01' 's3cr3t' 'C:\yok' 'Windows' $null }
+    })
+    $requests = @($serverPs.EndInvoke($serverRun) | ForEach-Object { $_ })
+} finally { $listener.Stop(); $serverPs.Dispose() }
+for ($n = 0; $n -lt $wsCases.Count; $n++) {
+    $case = $wsCases[$n]; $r = $wsResults[$n]
+    Assert-True "ws $($case.Name)" { ($r.Level -eq $case.Level) -and ((-not $case.Match) -or ($r.Message -match $case.Match)) -and -not $r.Message.Contains('s3cr3t') }
 }
-Assert-True 'ws 404 proxy'           { (Get-WebSocketCheckResult "HTTP/1.1 404 Not Found`r`n`r`n").Level -eq 'Proxy' }
-Assert-True 'ws 400 proxy'           { (Get-WebSocketCheckResult "HTTP/1.1 400 Bad Request`r`n`r`n").Level -eq 'Proxy' }
-Assert-True 'ws 502 proxy'           { (Get-WebSocketCheckResult "HTTP/1.1 502 Bad Gateway`r`n`r`n").Level -eq 'Proxy' }
-Assert-True 'ws 200 html proxy'      { (Get-WebSocketCheckResult "HTTP/1.1 200 OK`r`nContent-Type: text/html`r`n`r`n").Level -eq 'Proxy' }
+$lines = $requests[1]
+Assert-True 'ws 500 mesaji kodlu'     { $wsResults[1].Message -match '\(500\)' }
+Assert-True 'ws istek basliklari'    { ($lines[0] -eq 'GET /wsagents/ HTTP/1.1') -and ($lines -contains 'Node-Name: build-01') -and ($lines -contains 'Secret-Key: s3cr3t') -and ($lines -contains 'X-Remoting-Capability: dummy') -and ($lines -contains 'Sec-WebSocket-Version: 13') }
+Assert-True 'ws anahtar 16 bayt'     { [Convert]::FromBase64String((($lines | Where-Object { $_ -like 'Sec-WebSocket-Key: *' }) -replace '^Sec-WebSocket-Key: ', '')).Length -eq 16 }
 Assert-True 'ws bos yanit proxy'     { (Get-WebSocketCheckResult '').Level -eq 'Proxy' }
-Assert-True 'ws 500 fail'            { (Get-WebSocketCheckResult "HTTP/1.1 500 Server Error`r`n`r`n").Level -eq 'Fail' }
+Assert-True 'ws secret yok fail'     { (Invoke-WebSocketCheck 'http://127.0.0.1:1/' 'build-01' '' (Join-Path $env:TEMP ([guid]::NewGuid())) 'Windows' $null).Level -eq 'Fail' }
 
 # Sertifika karari
 $cert = [byte[]] @(1, 2, 3)

@@ -266,46 +266,91 @@ Assert-True 'kendi gorevi reddedilirse dur' { ((Invoke-TaskCheck) -eq 'THROW') -
 Remove-Item function:Read-Host, function:Get-ScheduledTask, function:Stop-ScheduledTask, function:Disable-ScheduledTask, function:Unregister-ScheduledTask
 $NonInteractive = $false
 
-# WebSocket on kontrolu
-function Get-WsCode([string] $Response) { $r = Get-WebSocketCheckResult $Response; return ('{0}|{1}' -f $r.Ok, $r.Code) }
-Assert-True 'ws 101 tamam'            { (Get-WsCode "HTTP/1.1 101 Switching Protocols`r`nUpgrade: websocket`r`nX-Remoting-Capability: x`r`n`r`n") -eq 'True|101' }
-Assert-True 'ws 101 baslik yok'       { (Get-WsCode "HTTP/1.1 101 Switching Protocols`r`nUpgrade: websocket`r`n`r`n") -eq 'False|101' }
-Assert-True 'ws 403 secret'           { ((Get-WebSocketCheckResult "HTTP/1.1 403 Forbidden`r`n`r`n").Message) -match 'secret' }
-Assert-True 'ws 400 proxy'            { ((Get-WebSocketCheckResult "HTTP/1.1 400 Bad Request`r`n`r`n").Message) -match 'Upgrade' }
-Assert-True 'ws 200 html proxy'       { ((Get-WebSocketCheckResult "HTTP/1.1 200 OK`r`nContent-Type: text/html; charset=utf-8`r`n`r`n").Message) -match 'Upgrade' }
-Assert-True 'ws 404 node veya proxy'  { ((Get-WebSocketCheckResult "HTTP/1.1 404 Not Found`r`n`r`n").Message) -match 'node' }
-Assert-True 'ws diger kod'            { ((Get-WebSocketCheckResult "HTTP/1.1 500 Server Error`r`n`r`n").Message) -match '500' }
-Assert-True 'ws bos yanit'            { (Get-WsCode '') -eq 'False|0' }
-$capBytes = [Convert]::FromBase64String($RemotingCapability.Substring('<===[JENKINS REMOTING CAPACITY]===>'.Length))
-Assert-True 'capability serilestirme' { ($capBytes[0] -eq 0xAC) -and ($capBytes[1] -eq 0xED) -and ([Text.Encoding]::ASCII.GetString($capBytes, 8, 26) -eq 'hudson.remoting.Capability') }
-
-# Yerel sahte sunucuyla el sikismasi: istek basliklari ve kapanis (sunucu ayri runspace'te)
+# WebSocket on kontrolu: Jenkins 2.580.3'te olculen kod ve govde kombinasyonlari, sahte sunucu uzerinden
+$J = "X-Jenkins: 2.580.3`r`n"
+$wsCases = @(
+    @{ Name = '500 + X-Jenkins ad ve secret dogru'; Reply = "HTTP/1.1 500 Server Error`r`n${J}Content-Length: 20`r`n`r`njava.io.IOException!"; Kind = 'Ok' }
+    @{ Name = '101 tamam';                Reply = "HTTP/1.1 101 Switching Protocols`r`nUpgrade: websocket`r`n`r`nKALAN"; Kind = 'Ok' }
+    @{ Name = '403 secret yanlis';        Reply = "HTTP/1.1 403 Forbidden`r`n${J}Content-Length: 0`r`n`r`n"; Kind = 'Secret' }
+    @{ Name = '400 no such agent';        Reply = "HTTP/1.1 400 Bad Request`r`n${J}Content-Length: 14`r`n`r`nno such agent`n"; Kind = 'Node' }
+    @{ Name = '400 baslik yok';           Reply = "HTTP/1.1 400 Bad Request`r`n${J}Content-Length: 66`r`n`r`nThis endpoint is only for use from agent.jar in WebSocket mode....."; Kind = 'Headers' }
+    @{ Name = '502 X-Jenkins yok';        Reply = "HTTP/1.1 502 Bad Gateway`r`nServer: nginx`r`nContent-Length: 39`r`n`r`n<html><h1>502 Bad Gateway</h1></html>.."; Kind = 'NotJenkins' }
+    @{ Name = '404 IIS sayfasi';          Reply = "HTTP/1.1 404 Not Found`r`nServer: Microsoft-IIS/10.0`r`n`r`n<html>IIS 404</html>"; Kind = 'NotJenkins' }
+    @{ Name = '500 X-Jenkins yok';        Reply = "HTTP/1.1 500 Server Error`r`nContent-Length: 5`r`n`r`nhata!"; Kind = 'NotJenkins' }
+    @{ Name = '404 Jenkins diger';        Reply = "HTTP/1.1 404 Not Found`r`n${J}Content-Length: 9`r`n`r`nnot found"; Kind = 'Other' }
+    @{ Name = 'secret govdede maskelenir'; Reply = "HTTP/1.1 409 Conflict`r`n${J}Content-Length: 17`r`n`r`nbad key s3cr3t ok"; Kind = 'Other' }
+)
+$listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$port = $listener.LocalEndpoint.Port
+$serverPs = [powershell]::Create().AddScript({
+    param($Listener, $Replies)
+    $requests = @()
+    foreach ($reply in $Replies) {
+        $server = $Listener.AcceptTcpClient()
+        $server.ReceiveTimeout = 10000
+        $reader = New-Object IO.StreamReader($server.GetStream())
+        $lines = @()
+        while (($line = $reader.ReadLine())) { $lines += $line }
+        $requests += ,$lines
+        $bytes = [Text.Encoding]::ASCII.GetBytes($reply)
+        $server.GetStream().Write($bytes, 0, $bytes.Length)
+        Start-Sleep -Milliseconds 300
+        $server.Close()
+    }
+    return ,$requests
+}).AddArgument($listener).AddArgument([string[]] @($wsCases | ForEach-Object { $_.Reply }))
+$serverRun = $serverPs.BeginInvoke()
+try {
+    $wsResults = @(foreach ($case in $wsCases) {
+        $raw = [JenkinsAgentTls]::ProbeWebSocket("http://127.0.0.1:$port/jenkins/wsagents/", 'build-01', 's3cr3t', 'Windows', '')
+        @{ Raw = $raw; Result = (Get-WebSocketCheckResult $raw 's3cr3t') }
+    })
+    $requests = @($serverPs.EndInvoke($serverRun) | ForEach-Object { $_ })
+} finally { $listener.Stop(); $serverPs.Dispose() }
+for ($n = 0; $n -lt $wsCases.Count; $n++) {
+    $case = $wsCases[$n]; $r = $wsResults[$n].Result
+    Assert-True "ws $($case.Name)" { ($r.Kind -eq $case.Kind) -and ($r.Ok -eq ($case.Kind -eq 'Ok')) }
+}
+$lines = $requests[0]
+$wsKey = ($lines | Where-Object { $_ -like 'Sec-WebSocket-Key: *' }) -replace '^Sec-WebSocket-Key: ', ''
+Assert-True 'ws istek satiri'         { $lines[0] -eq 'GET /jenkins/wsagents/ HTTP/1.1' }
+Assert-True 'ws istek basliklari'     { ($lines -contains 'Node-Name: build-01') -and ($lines -contains 'Secret-Key: s3cr3t') -and ($lines -contains 'Upgrade: websocket') -and ($lines -contains 'Connection: Upgrade') -and ($lines -contains 'Sec-WebSocket-Version: 13') -and ($lines -contains 'X-Remoting-Capability: dummy') }
+Assert-True 'ws Secret basligi yok'   { -not ($lines -like 'Secret: *') }
+Assert-True 'ws anahtar 16 bayt'      { [Convert]::FromBase64String($wsKey).Length -eq 16 }
+Assert-True 'ws anahtar rastgele'     { $wsKey -ne (($requests[1] | Where-Object { $_ -like 'Sec-WebSocket-Key: *' }) -replace '^Sec-WebSocket-Key: ', '') }
+Assert-True 'ws 101 govde okunmaz'    { -not $wsResults[1].Raw.Contains('KALAN') }
+Assert-True 'ws govde okunur'         { $wsResults[3].Raw.Contains('no such agent') }
+Assert-True 'ws secret maskelenir'    { ($wsResults[9].Result.Message -match 'bad key \*\*\* ok') -and -not $wsResults[9].Result.Message.Contains('s3cr3t') }
+Assert-True 'ws diger kod ve ozet'    { $wsResults[8].Result.Message -match '404.*not found' }
+Assert-True 'ws proxy ozeti'          { $wsResults[5].Result.Message -match '502 Bad Gateway' }
+Assert-True 'ws 403 proxy notu yok'   { (Get-WebSocketCheckResult "HTTP/1.1 403 Forbidden`r`n`r`n").Message -notmatch 'proxy' }
+Assert-True 'ws 500 mesaji kodlu'     { $wsResults[0].Result.Message -match "ad ve secret'i kabul etti \(500\)" }
+# Govde okumasi toplam 3 sn ile sinirli: sunucu Content-Length'siz ve yarim saniyede bir bayt gonderir
 $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $port = $listener.LocalEndpoint.Port
 $serverPs = [powershell]::Create().AddScript({
     param($Listener)
     $server = $Listener.AcceptTcpClient()
-    $server.ReceiveTimeout = 10000
     $reader = New-Object IO.StreamReader($server.GetStream())
-    $lines = @()
-    while (($line = $reader.ReadLine())) { $lines += $line }
-    $reply = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 101 Switching Protocols`r`nX-Remoting-Capability: y`r`n`r`nKALAN")
-    $server.GetStream().Write($reply, 0, $reply.Length)
-    Start-Sleep -Milliseconds 500
+    while (($line = $reader.ReadLine())) { }
+    $stream = $server.GetStream()
+    $head = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 500 Server Error`r`nX-Jenkins: 1`r`n`r`n")
+    $stream.Write($head, 0, $head.Length)
+    try { for ($n = 0; $n -lt 20; $n++) { $stream.WriteByte(65); Start-Sleep -Milliseconds 500 } } catch { }
     $server.Close()
-    return ,$lines
 }).AddArgument($listener)
 $serverRun = $serverPs.BeginInvoke()
 try {
-    $wsResponse = [JenkinsAgentTls]::WebSocketHandshake("http://127.0.0.1:$port/jenkins/wsagents/", 'build-01', 's3cr3t', 'cap', 'Windows', '')
-    $lines = @($serverPs.EndInvoke($serverRun) | ForEach-Object { $_ })
-} finally { $listener.Stop(); $serverPs.Dispose() }
-Assert-True 'ws istek satiri'         { $lines[0] -eq 'GET /jenkins/wsagents/ HTTP/1.1' }
-Assert-True 'ws istek basliklari'     { ($lines -contains 'Node-Name: build-01') -and ($lines -contains 'Secret: s3cr3t') -and ($lines -contains 'Upgrade: websocket') -and ($lines -contains 'X-Remoting-Capability: cap') }
-Assert-True 'ws yanit sadece baslik'  { (Get-WsCode $wsResponse) -eq 'True|101' -and -not $wsResponse.Contains('KALAN') }
-Assert-Throws 'ws satir sonlu secret red' { [JenkinsAgentTls]::WebSocketHandshake('http://127.0.0.1:1/', 'n', "a`nb", 'c', 'Windows', '') }
-Assert-Throws 'ws kontrol karakterli ad red' { [JenkinsAgentTls]::WebSocketHandshake('http://127.0.0.1:1/', "n`rX: y", 's', 'c', 'Windows', '') }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $slow = [JenkinsAgentTls]::ProbeWebSocket("http://127.0.0.1:$port/wsagents/", 'build-01', 's', 'Windows', '')
+    $watch.Stop()
+} finally { $listener.Stop(); try { $serverPs.EndInvoke($serverRun) } catch { }; $serverPs.Dispose() }
+Assert-True 'ws govde okumasi 3 sn sinirli' { ($watch.Elapsed.TotalSeconds -lt 5) -and $slow.Contains('AA') }
+Assert-True 'ws bos yanit'            { (Get-WebSocketCheckResult '').Kind -eq 'NotJenkins' }
+Assert-Throws 'ws satir sonlu secret red' { [JenkinsAgentTls]::ProbeWebSocket('http://127.0.0.1:1/', 'n', "a`nb", 'Windows', '') }
+Assert-Throws 'ws kontrol karakterli ad red' { [JenkinsAgentTls]::ProbeWebSocket('http://127.0.0.1:1/', "n`rX: y", 's', 'Windows', '') }
 
 # Mod degisince eski truststore silinir
 $storeDir = Join-Path $env:TEMP ('jat-' + [guid]::NewGuid())
@@ -413,8 +458,8 @@ try {
 }
 
 # Node adi ve secret: WebSocket sonucu alindigi anda yorumlanir
-function Invoke-NodeCheck([int[]] $Codes, [bool] $Interactive, [bool] $AgentRunning = $false, [string[]] $Answers = @()) {
-    $script:Codes = $Codes; $script:Tried = 0; $script:Answers = $Answers; $script:Asked = 0
+function Invoke-NodeCheck([string[]] $Kinds, [bool] $Interactive, [string[]] $Answers = @(), [bool] $AgentRunning = $false) {
+    $script:Kinds = $Kinds; $script:Tried = 0; $script:Answers = $Answers; $script:Asked = 0
     & {
         $NonInteractive = -not $Interactive; $Force = $false; $Secret = 'ilk'; $AgentName = $null
         function Write-Host { }
@@ -422,20 +467,25 @@ function Invoke-NodeCheck([int[]] $Codes, [bool] $Interactive, [bool] $AgentRunn
         function ConvertTo-PlainText { 'yeni' }
         function Test-IsNodeAgentRunning { $AgentRunning }
         function Test-AgentWebSocket([string] $Url, [string] $Name, [string] $SecretText) {
-            $code = $script:Codes[$script:Tried]; $script:Tried++
-            @{ Ok = ($code -eq 101); Code = $code; Message = "kod $code" }
+            $kind = $script:Kinds[$script:Tried]; $script:Tried++
+            @{ Ok = ($kind -eq 'Ok'); Code = 0; Kind = $kind; Message = "sonuc $kind" }
         }
         try { $r = Read-CheckedNodeSecret -Url 'http://j/' -Name 'build-01' -SecretPath 'C:\yok\secret.txt' -Trust @{ Mode = 'Windows' }; return "$($r.Name)|$($r.Secret)" } catch { return 'THROW' }
     }
 }
-Assert-True 'ws 101 devam'                 { (Invoke-NodeCheck @(101) $false) -eq 'build-01|ilk' }
-Assert-True 'NI 403 hata'                  { (Invoke-NodeCheck @(403) $false) -eq 'THROW' }
-Assert-True '403 ad ve secret tekrar sorar' { ((Invoke-NodeCheck @(403, 101) $true $false @('', 'build-02', 's')) -eq 'build-02|yeni') -and $script:Tried -eq 2 }
-Assert-True '403 deneme siniri'            { ((Invoke-NodeCheck @(403, 403, 403, 101) $true $false @('', 'a', 's', '', 'b', 's')) -eq 'THROW') -and $script:Tried -eq 3 }
-Assert-True '403 hayir: dogrulamadan devam' { ((Invoke-NodeCheck @(403) $true $false @('h')) -eq 'build-01|ilk') -and $script:Tried -eq 1 }
-Assert-True '403 + calisan agent secret yanlis demez' { (Invoke-NodeCheck @(403) $false $true) -eq 'build-01|ilk' }
-Assert-True 'NI proxy 502 uyarip devam'    { (Invoke-NodeCheck @(502) $false) -eq 'build-01|ilk' }
-Assert-True 'proxy 404 hayir derse dur'    { (Invoke-NodeCheck @(404) $true $false @('h')) -eq 'THROW' }
+Assert-True 'ws ok devam'                  { (Invoke-NodeCheck @('Ok') $false) -eq 'build-01|ilk' }
+Assert-True 'NI secret yanlis hata'        { (Invoke-NodeCheck @('Secret') $false) -eq 'THROW' }
+Assert-True 'NI node yok hata'             { (Invoke-NodeCheck @('Node') $false) -eq 'THROW' }
+Assert-True 'secret yanlis ad ve secret tekrar sorar' { ((Invoke-NodeCheck @('Secret', 'Ok') $true @('', 'build-02', 's')) -eq 'build-02|yeni') -and $script:Tried -eq 2 }
+Assert-True 'node yok tekrar sorar'        { ((Invoke-NodeCheck @('Node', 'Ok') $true @('', 'build-02', 's')) -eq 'build-02|yeni') -and $script:Tried -eq 2 }
+Assert-True 'deneme siniri'                { ((Invoke-NodeCheck @('Secret', 'Secret', 'Secret', 'Ok') $true @('', 'a', 's', '', 'b', 's')) -eq 'THROW') -and $script:Tried -eq 3 }
+Assert-True 'hayir: dogrulamadan devam'    { ((Invoke-NodeCheck @('Secret') $true @('h')) -eq 'build-01|ilk') -and $script:Tried -eq 1 }
+Assert-True 'NI proxy uyarip devam'        { (Invoke-NodeCheck @('NotJenkins') $false) -eq 'build-01|ilk' }
+Assert-True 'NI baslik silinmis uyarip devam' { (Invoke-NodeCheck @('Headers') $false) -eq 'build-01|ilk' }
+Assert-True 'proxy hayir derse dur'        { (Invoke-NodeCheck @('Other') $true @('h')) -eq 'THROW' }
+Assert-True 'NI 403 + calisan agent devam' { ((Invoke-NodeCheck @('Secret') $false @() $true) -eq 'build-01|ilk') -and $script:Tried -eq 1 }
+Assert-True '403 + calisan agent sormaz'   { ((Invoke-NodeCheck @('Secret') $true @() $true) -eq 'build-01|ilk') -and $script:Asked -eq 0 }
+Assert-True 'node yok + calisan agent hata' { (Invoke-NodeCheck @('Node') $false @() $true) -eq 'THROW' }
 Assert-True 'NI gecersiz ad hata'          { $NonInteractive = $true; $AgentName = 'a b'; try { Read-AgentName 6>$null; $false } catch { $true } }
 
 # Ana script: parse, BOM yok (irm | iex bozulur), sadece ASCII
