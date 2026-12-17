@@ -19,6 +19,7 @@ kendi değerlerinizle değiştirin. `<secret>`, `<sha256>` gibi işaretleri de g
 9. [Durum, loglar ve yeniden başlatma](#9-durum-loglar-ve-yeniden-başlatma)
 10. [Sorun giderme](#10-sorun-giderme)
 11. [Güvenlik notları](#11-güvenlik-notları)
+12. [Form arayüzü ile kurulum](#12-form-arayüzü-ile-kurulum)
 
 ## 1. Gereksinimler
 
@@ -738,3 +739,35 @@ commit sabit adresini kullanın (bkz. [10.1](#101-irm--iex-sözdizimi-hatası-ut
 ## 11. Güvenlik notları
 
 Secret, zamanlanmış görevin komut satırına yazılmaz. Wrapper, agent'a `-secret @C:\jenkins-agent\secret.txt` biçiminde dosya yolu verir. `secret.txt` dosyasında kalıtım kapatılır; yalnızca `SYSTEM`, `Administrators` ve görev hesabı erişebilir. `start-agent.ps1`, `agent.jar` ve Temurin klasörü de kısıtlanır. Görev hesabı yalnızca okuyup çalıştırabilir. Standart kullanıcılar `SYSTEM` olarak çalışan dosyaları değiştiremez. `-Secret` ile verilen değer PowerShell geçmişinde (PSReadLine geçmiş dosyası dahil) kalır. Komut satırına yazmak yerine `Get-Content` ile dosyadan verin ya da etkileşimli soruya cevap verin. Sertifika kontrolünü kapatmak, agent'ı ağdaki herhangi bir sahte Jenkins'e açar. Son çare olarak kullanın. Java ve `agent.jar` HTTPS ile indirilir. İndirilen dosyaların imza kontrolü yapılmaz. Görev hesabının parolası Görev Zamanlayıcı tarafından saklanır ve düz metin dosyaya yazılmaz. Yine de bu hesabın yetkilerini en aza indirin.
+
+## 12. Form arayüzü ile kurulum
+
+`windows/Install-JenkinsAgent-GUI.ps1` aynı kurulumu bir pencereden yapar. Sonuç konsol scriptininkiyle aynıdır: `C:\jenkins-agent` ve `C:\jenkins` klasörleri, `JenkinsAgent-<node>` görevi, `start-agent.ps1`, `truststore.p12` ve `secret.txt`. Bu yüzden biriyle kurulan agent diğeriyle güncellenebilir.
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/iso-bt/Jenkins-Agent-Installer/master/windows/Install-JenkinsAgent-GUI.ps1 | iex
+```
+
+Pencere yönetici değilse ya da form için gereken STA modunda değilse script yeni bir Windows PowerShell penceresi açar. `irm | iex` ile çalışıyorsa yeni pencere scripti diske yazmadan kendisi indirir. Yönetici değilse UAC onayı istenir. `C:\jenkins-agent\start-agent.ps1` varsa adres, node adı, workDir, Java yolu ve görev hesabı alanlara gelir. Secret ve parola okunmaz.
+
+Form beş bölümden oluşur: Jenkins adresi ve sertifika modu, node adı ile klasörler, görev hesabı, Java, secret. Üç bölümde `Test` düğmesi vardır ve sonucu yeşil, turuncu ya da kırmızı bir satırla gösterir.
+
+URL testi Jenkins'e bağlanır ve sertifikayı Windows deposuna göre kontrol eder. Doğrulanamazsa sertifikanın konusu ile vereni ve geçerlilik tarihleri gösterilir. Altında SHA-256 ile SHA-1 parmak izleri durur, ardından sabitleme onayı sorulur. Evet derseniz mod `Sabitle` olur. Ad uyuşmazlığı ya da süresi geçmiş zincir sabitlemeyle çözülmez, test kırmızı kalır. `Kontrol yok` seçeneği ayrı bir uyarı ve onay ister.
+
+Hesap testi parolayı görevin kullandığı oturum türüyle (batch) dener. `svc.jenkins` gibi öneksiz bir ad Windows'un bulduğu tam ada (`HOST\svc.jenkins` ya da `CORP\svc.jenkins`) çevrilir ve alana yazılır. Aynı ad hem yerelde hem domain'de varsa bu da belirtilir. Parola doğru ama hesapta "Log on as a batch job" hakkı yoksa sonuç turuncudur, kuruluma engel olmaz.
+
+WebSocket testi `<url>/wsagents/` adresine agent'ın gönderdiği isteğin aynısını, seçili sertifika moduyla yollar. 101 yanıtı secret ile node adının doğru olduğunu gösterir. 401 ya da 403 secret veya node adının yanlış olduğunu gösterir. Araya giren proxy `Upgrade` ve `Connection` başlıklarını iletmiyorsa yanıt çoğunlukla 400 ya da 502 olur; 404 de aynı nedenden gelebilir. Node zaten bağlıysa Jenkins ikinci bağlantıyı reddeder. Yanıtta bu neden yazıyorsa ya da bu makinede aynı node için çalışan bir agent varsa test bunu söyler ve sonucu turuncu gösterir.
+
+`Kur` düğmesi üç test de geçince açılır. Proxy uyarısı varsa kurulumdan önce ayrıca onay istenir. Kurulum başlamadan yapılacak işlerin listesi gösterilir. Bu kurulumun dışında başlatılmış bir agent süreci varsa her biri için ayrı ayrı durdurulsun mu diye sorulur; varsayılan Hayır'dır. Bu kurulumun kendi `agent.jar`'ını kullanan süreç sormadan durdurulur.
+
+Var olan görev silinmez. Kurulum süresince devre dışı kalır, sonunda aynı adla yerinde yeniden kaydedilir. Arada bir adım başarısız olursa eski görev yeniden açılır ve kırmızı hata gösterilir. Başarı mesajı yalnızca bütün adımlar bittiğinde çıkar.
+
+Testler ve kurulum arka planda çalışır, pencere donmaz. Alttaki log kutusunun içeriği `%TEMP%\install-gui.log` dosyasına da yazılır ve kurulumdan sonra kurulum klasörüne kopyalanır. Secret ve parola alanları maskelidir, loglara yazılmaz.
+
+Testler Pester gerektirmez:
+
+```powershell
+powershell.exe -NoProfile -File windows\tests\Install-JenkinsAgent-GUI.Tests.ps1
+```
+
+Test dosyası scripti `-LoadOnly` ile yükler, form açılmaz. Testlerden biri form scriptinin ürettiği `start-agent.ps1` içeriğini konsol scriptininkiyle karşılaştırır.

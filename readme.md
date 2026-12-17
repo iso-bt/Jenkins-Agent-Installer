@@ -19,6 +19,8 @@ Verilmeyen her değer adım adım sorulur. Tüm değerler parametre olarak veril
 | `windows/Install-JenkinsAgent.ps1` | Windows kurulum scripti (Windows PowerShell 5.1) |
 | `windows/tests/Install-JenkinsAgent.Tests.ps1` | Yardımcı fonksiyonların testleri |
 | `linux/install-jenkins-agent.sh` | Linux kurulum scripti (bash, systemd) |
+| `windows/Install-JenkinsAgent-GUI.ps1` | Aynı kurulumu form arayüzüyle yapan script |
+| `windows/tests/Install-JenkinsAgent-GUI.Tests.ps1` | Form scriptinin testleri |
 
 ## Gereksinimler
 
@@ -77,6 +79,12 @@ Yönetici olarak açılmış bir PowerShell penceresinde:
 
 ```powershell
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/iso-bt/Jenkins-Agent-Installer/master/windows/Install-JenkinsAgent.ps1 | iex
+```
+
+Form arayüzüyle kurmak için (bkz. [Windows kılavuzu, 12. bölüm](docs/windows.md#12-form-arayüzü-ile-kurulum)):
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://raw.githubusercontent.com/iso-bt/Jenkins-Agent-Installer/master/windows/Install-JenkinsAgent-GUI.ps1 | iex
 ```
 
 Parametre vererek:
