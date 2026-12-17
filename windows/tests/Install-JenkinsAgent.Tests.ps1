@@ -199,6 +199,105 @@ Assert-True 'proxy tespit edilir'     { (Get-SystemProxy 'https://jenkins.exampl
 Assert-True 'proxy bypass listesi'    { $null -eq (Get-SystemProxy 'https://jenkins.direct.org/') }
 [Net.WebRequest]::DefaultWebProxy = $prevProxy
 
+# Java ciktisi logu
+Assert-True 'wrapper java logu'       { $wrapper.Contains("`$JavaLogPath = 'C:\jenkins-agent\agent-java.log'") -and $wrapper.Contains('ForEach-Object { Add-JavaLog') -and $wrapper.Contains('function Limit-LogFile {') }
+$logDir = Join-Path $env:TEMP ('jat-' + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $logDir | Out-Null
+try {
+    $log = Join-Path $logDir 'agent-java.log'
+    Set-Content -LiteralPath $log -Value ('x' * 50)
+    Limit-LogFile $log 100
+    Assert-True 'log sinir altinda kalir'  { (Test-Path -LiteralPath $log) -and -not (Test-Path -LiteralPath "$log.1") }
+    Set-Content -LiteralPath "$log.1" -Value 'eski yedek'
+    Set-Content -LiteralPath $log -Value ('y' * 200)
+    Limit-LogFile $log 100
+    Assert-True 'log tek yedege doner'     { (-not (Test-Path -LiteralPath $log)) -and ((Get-Content -LiteralPath "$log.1") -like 'yyy*') -and @(Get-ChildItem -LiteralPath $logDir).Count -eq 1 }
+    Assert-True 'olmayan log hata vermez'  { Limit-LogFile (Join-Path $logDir 'yok.log') 100; $true }
+} finally {
+    Remove-Item -LiteralPath $logDir -Recurse -Force
+}
+
+# Cift agent tespiti ve secret maskeleme
+$own = 'java.exe -Djavax.net.ssl.trustStoreType=Windows-ROOT -jar C:\jenkins-agent\agent.jar -url https://j/ -secret @C:\jenkins-agent\secret.txt -name build-01 -webSocket'
+$manual = 'java -jar D:\tmp\agent.jar -url https://j/ -secret ' + ('ab' * 32) + ' -name build-01 -webSocket'
+$jnlp = 'java -jar agent.jar -jnlpUrl https://j/computer/build-01/jenkins-agent.jnlp ' + ('cd' * 32) + ' -workDir C:\x'
+Assert-True 'kendi sureci'            { (Test-IsNodeAgentCommandLine $own 'build-01') -and (Test-IsOwnAgentCommandLine $own 'build-01' 'C:\jenkins-agent\agent.jar') }
+Assert-True 'elle baslatilan yabanci' { (Test-IsNodeAgentCommandLine $manual 'build-01') -and -not (Test-IsOwnAgentCommandLine $manual 'build-01' 'C:\jenkins-agent\agent.jar') }
+Assert-True 'jnlpUrl yabanci'         { (Test-IsNodeAgentCommandLine $jnlp 'build-01') -and -not (Test-IsOwnAgentCommandLine $jnlp 'build-01' 'C:\jenkins-agent\agent.jar') }
+Assert-True 'baska node eslesmez'     { -not (Test-IsNodeAgentCommandLine $jnlp 'build-010') -and -not (Test-IsNodeAgentCommandLine 'java -jar app.jar -name build-01' 'build-01') }
+Assert-True 'secret maskelenir'       { (Hide-Secret $manual) -eq 'java -jar D:\tmp\agent.jar -url https://j/ -secret *** -name build-01 -webSocket' }
+Assert-True 'konumsal secret maskelenir' { -not (Hide-Secret $jnlp).Contains('cdcd') -and (Hide-Secret $jnlp).Contains('/computer/build-01/') }
+Assert-True 'tirnakli secret maskelenir' { (Hide-Secret 'x -secret "a b" -name n') -eq 'x -secret *** -name n' }
+
+# Mevcut zamanlanmis gorevler
+function New-FakeTask([string] $Name, [string] $Execute, [string] $Arguments) {
+    return [pscustomobject]@{ TaskName = $Name; TaskPath = '\'; State = 'Ready'; Actions = @([pscustomobject]@{ Execute = $Execute; Arguments = $Arguments }) }
+}
+Assert-True 'gorev: agent.jar action'   { Test-IsJenkinsTask (New-FakeTask 'Eski' 'java.exe' '-jar C:\x\agent.jar -name build-01') }
+Assert-True 'gorev: jenkins adli'       { Test-IsJenkinsTask (New-FakeTask 'Jenkins Slave' 'cmd.exe' '/c C:\x\run.bat') }
+Assert-True 'gorev: ilgisiz'            { -not (Test-IsJenkinsTask (New-FakeTask 'Yedek' 'robocopy.exe' 'C:\a D:\b')) }
+Assert-True 'gorev komutu maskeli'      { (Get-TaskCommandText (New-FakeTask 'Eski' 'java.exe' ('-jar agent.jar -secret ' + ('ef' * 32)))) -eq 'java.exe -jar agent.jar -secret ***' }
+
+# Gorev karari (sahte Task Scheduler): ardisik iki calistirmada kendi gorevi degisir, yabanci kalir
+function Get-ScheduledTask { $script:FakeTasks }
+function Stop-ScheduledTask { }
+function Unregister-ScheduledTask([string] $TaskPath, [string] $TaskName) { $script:Removed += $TaskName; $script:FakeTasks = @($script:FakeTasks | Where-Object { $_.TaskName -ne $TaskName }) }
+function Invoke-TaskCheck { $script:Removed = @(); try { Resolve-ExistingAgentTask 'JenkinsAgent-build-01' 'build-01' 6>$null; return 'OK' } catch { return 'THROW' } }
+$NonInteractive = $true; $Force = $false; $ReplaceExistingTask = $false
+foreach ($run in 1, 2) {
+    $script:FakeTasks = @((New-FakeTask 'JenkinsAgent-build-01' 'powershell.exe' '-File C:\jenkins-agent\start-agent.ps1'), (New-FakeTask 'Jenkins Eski' 'java.exe' '-jar D:\agent.jar -name build-01'), (New-FakeTask 'Jenkins Yedek' 'robocopy.exe' 'D:\jenkins E:\yedek'), (New-FakeTask 'Baska Node' 'java.exe' '-jar D:\agent.jar -name build-02'), (New-FakeTask 'JenkinsAgent-diger' 'powershell.exe' '-File x'))
+    Assert-True "NI calistirma $run kendi gorevi" { ((Invoke-TaskCheck) -eq 'OK') -and (($script:Removed -join ',') -eq 'JenkinsAgent-build-01') }
+}
+$ReplaceExistingTask = $true
+Assert-True 'NI ReplaceExistingTask sadece bu node' { ((Invoke-TaskCheck) -eq 'OK') -and (($script:Removed -join ',') -eq 'Jenkins Eski') -and (@($script:FakeTasks).Count -eq 3) }
+$ReplaceExistingTask = $false; $NonInteractive = $false
+function Read-Host { 'h' }
+$script:FakeTasks = @(New-FakeTask 'JenkinsAgent-build-01' 'powershell.exe' 'x')
+Assert-True 'kendi gorevi reddedilirse dur' { (Invoke-TaskCheck) -eq 'THROW' }
+Remove-Item function:Read-Host, function:Get-ScheduledTask, function:Stop-ScheduledTask, function:Unregister-ScheduledTask
+$NonInteractive = $false
+
+# WebSocket on kontrolu
+function Get-WsCode([string] $Response) { $r = Get-WebSocketCheckResult $Response; return ('{0}|{1}' -f $r.Ok, $r.Code) }
+Assert-True 'ws 101 tamam'            { (Get-WsCode "HTTP/1.1 101 Switching Protocols`r`nUpgrade: websocket`r`nX-Remoting-Capability: x`r`n`r`n") -eq 'True|101' }
+Assert-True 'ws 101 baslik yok'       { (Get-WsCode "HTTP/1.1 101 Switching Protocols`r`nUpgrade: websocket`r`n`r`n") -eq 'False|101' }
+Assert-True 'ws 403 secret'           { ((Get-WebSocketCheckResult "HTTP/1.1 403 Forbidden`r`n`r`n").Message) -match 'secret' }
+Assert-True 'ws 400 proxy'            { ((Get-WebSocketCheckResult "HTTP/1.1 400 Bad Request`r`n`r`n").Message) -match 'Upgrade' }
+Assert-True 'ws 200 html proxy'       { ((Get-WebSocketCheckResult "HTTP/1.1 200 OK`r`nContent-Type: text/html; charset=utf-8`r`n`r`n").Message) -match 'Upgrade' }
+Assert-True 'ws 404 node veya proxy'  { ((Get-WebSocketCheckResult "HTTP/1.1 404 Not Found`r`n`r`n").Message) -match 'node' }
+Assert-True 'ws diger kod'            { ((Get-WebSocketCheckResult "HTTP/1.1 500 Server Error`r`n`r`n").Message) -match '500' }
+Assert-True 'ws bos yanit'            { (Get-WsCode '') -eq 'False|0' }
+$capBytes = [Convert]::FromBase64String($RemotingCapability.Substring('<===[JENKINS REMOTING CAPACITY]===>'.Length))
+Assert-True 'capability serilestirme' { ($capBytes[0] -eq 0xAC) -and ($capBytes[1] -eq 0xED) -and ([Text.Encoding]::ASCII.GetString($capBytes, 8, 26) -eq 'hudson.remoting.Capability') }
+
+# Yerel sahte sunucuyla el sikismasi: istek basliklari ve kapanis (sunucu ayri runspace'te)
+$listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$port = $listener.LocalEndpoint.Port
+$serverPs = [powershell]::Create().AddScript({
+    param($Listener)
+    $server = $Listener.AcceptTcpClient()
+    $server.ReceiveTimeout = 10000
+    $reader = New-Object IO.StreamReader($server.GetStream())
+    $lines = @()
+    while (($line = $reader.ReadLine())) { $lines += $line }
+    $reply = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 101 Switching Protocols`r`nX-Remoting-Capability: y`r`n`r`nKALAN")
+    $server.GetStream().Write($reply, 0, $reply.Length)
+    Start-Sleep -Milliseconds 500
+    $server.Close()
+    return ,$lines
+}).AddArgument($listener)
+$serverRun = $serverPs.BeginInvoke()
+try {
+    $wsResponse = [JenkinsAgentTls]::WebSocketHandshake("http://127.0.0.1:$port/jenkins/wsagents/", 'build-01', 's3cr3t', 'cap', 'Windows', '')
+    $lines = @($serverPs.EndInvoke($serverRun) | ForEach-Object { $_ })
+} finally { $listener.Stop(); $serverPs.Dispose() }
+Assert-True 'ws istek satiri'         { $lines[0] -eq 'GET /jenkins/wsagents/ HTTP/1.1' }
+Assert-True 'ws istek basliklari'     { ($lines -contains 'Node-Name: build-01') -and ($lines -contains 'Secret: s3cr3t') -and ($lines -contains 'Upgrade: websocket') -and ($lines -contains 'X-Remoting-Capability: cap') }
+Assert-True 'ws yanit sadece baslik'  { (Get-WsCode $wsResponse) -eq 'True|101' -and -not $wsResponse.Contains('KALAN') }
+Assert-Throws 'ws satir sonlu secret red' { [JenkinsAgentTls]::WebSocketHandshake('http://127.0.0.1:1/', 'n', "a`nb", 'c', 'Windows', '') }
+Assert-Throws 'ws kontrol karakterli ad red' { [JenkinsAgentTls]::WebSocketHandshake('http://127.0.0.1:1/', "n`rX: y", 's', 'c', 'Windows', '') }
+
 # Mod degisince eski truststore silinir
 $storeDir = Join-Path $env:TEMP ('jat-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $storeDir | Out-Null

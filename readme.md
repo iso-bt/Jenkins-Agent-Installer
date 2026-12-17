@@ -4,20 +4,13 @@ Windows ve Linux makinelere Jenkins inbound agent (webSocket) kurulumu yapan scr
 
 Script şunları yapar:
 
-- Java'yı hazırlar: Eclipse Temurin indirir ya da mevcut bir Java'yı kullanır (sürüm 17 ve üstü zorunlu)
-- Jenkins sunucusundan `agent.jar` dosyasını indirir
-- Node secret'ını erişimi kısıtlanmış bir dosyaya yazar
-- Agent'ı sistem açılışında başlayacak ve düşerse tekrar ayağa kalkacak şekilde kaydeder
-  (Windows: zamanlanmış görev, Linux: systemd servisi)
-- Jenkins sertifikası makinede doğrulanamazsa parmak izi ile sabitleme ya da kontrolü kapatma seçeneği sunar
-  (bkz. [HTTPS sertifikası](#https-sertifikası))
+Java'yı hazırlar: Eclipse Temurin indirir ya da mevcut bir Java'yı kullanır (sürüm 17 ve üstü zorunlu) Jenkins sunucusundan `agent.jar` dosyasını indirir. Node secret'ını erişimi kısıtlanmış bir dosyaya yazar. Agent'ı sistem açılışında başlayacak ve düşerse tekrar ayağa kalkacak şekilde kaydeder (Windows: zamanlanmış görev, Linux: systemd servisi) Jenkins sertifikası makinede doğrulanamazsa parmak izi ile sabitleme ya da kontrolü kapatma seçeneği sunar (bkz. [HTTPS sertifikası](#https-sertifikası))
 
 Verilmeyen her değer adım adım sorulur. Tüm değerler parametre olarak verilirse hiç soru sormadan çalışır.
 
 ## Kılavuzlar
 
-- [Windows kurulum kılavuzu](docs/windows.md): parametreler, otomatik kurulum örnekleri, sertifika, güncelleme, kaldırma, sorun giderme
-- [Linux kurulum kılavuzu](docs/linux.md): parametreler, otomatik kurulum örnekleri, sertifika, güncelleme, kaldırma, sorun giderme
+[Windows kurulum kılavuzu](docs/windows.md): parametreler, otomatik kurulum örnekleri, sertifika, güncelleme, kaldırma, sorun giderme. [Linux kurulum kılavuzu](docs/linux.md): parametreler, otomatik kurulum örnekleri, sertifika, güncelleme, kaldırma, sorun giderme.
 
 ## Dosyalar
 
@@ -29,14 +22,7 @@ Verilmeyen her değer adım adım sorulur. Tüm değerler parametre olarak veril
 
 ## Gereksinimler
 
-- Jenkins tarafında node önceden oluşturulmuş olmalı (Launch method: "Launch agent by connecting it to the controller").
-  Secret değeri node sayfasındaki komutta yer alır.
-- Jenkins sunucusunda WebSocket desteği açık olmalı (agent `-webSocket` ile bağlanır).
-- Windows: Windows 10 / Server 2016 ve üstü, Windows PowerShell 5.1, yönetici yetkisi.
-- Linux: systemd, bash, `curl` veya `wget`, `tar`, root yetkisi (veya sudo). `https` adresi için `curl` gerekir.
-  `openssl` ve `timeout` (coreutils), sertifika sistemce güvenilmiyorsa (kontrol kapatılacak olsa bile) ya da Java
-  sistem deposu yoksa gerekir.
-- Java'yı script indirecekse `api.adoptium.net` ve `github.com` adreslerine erişim.
+Jenkins tarafında node önceden oluşturulmuş olmalı (Launch method: "Launch agent by connecting it to the controller"). Secret değeri node sayfasındaki komutta yer alır. Jenkins sunucusunda WebSocket desteği açık olmalı (agent `-webSocket` ile bağlanır). Windows: Windows 10 / Server 2016 ve üstü, Windows PowerShell 5.1, yönetici yetkisi. Linux: systemd, bash, `curl` veya `wget`, `tar`, root yetkisi (veya sudo). `https` adresi için `curl` gerekir. `openssl` ve `timeout` (coreutils), sertifika sistemce güvenilmiyorsa (kontrol kapatılacak olsa bile) ya da Java sistem deposu yoksa gerekir. Java'yı script indirecekse `api.adoptium.net` ve `github.com` adreslerine erişim.
 
 ## HTTPS sertifikası
 
@@ -63,13 +49,7 @@ Güvenilmeyen sertifikada önce konu, yayıncı, geçerlilik tarihleri ve SHA-25
 
 Sertifika sorularında `-Force` (Windows) ve `-y` (Linux) evet demez. Soru sorulmadan karar vermek için:
 
-- Parmak izini bilip sabitlemek: Windows `-TrustedCertThumbprint <sha256>`, Linux `--trusted-cert-sha256 <hex>`.
-  Parmak izi eşleşirse sormadan sabitlenir, eşleşmezse ya da sertifika yukarıdaki nedenlerle sabitlenemiyorsa
-  kurulum durur.
-- Kontrolü sormadan kapatmak: Windows `-SkipCertificateCheck`, Linux `--skip-certificate-check`.
-  Uyarı yine yazılır, onay sorulmaz.
-- Linux'ta `--trusted-cert-sha256` ve `--skip-certificate-check` birlikte verilirse kurulum hata verip durur.
-- Sistemce güvenilen sertifikada bu seçenekler yok sayılır.
+Parmak izini bilip sabitlemek: Windows `-TrustedCertThumbprint <sha256>`, Linux `--trusted-cert-sha256 <hex>`. Parmak izi eşleşirse sormadan sabitlenir, eşleşmezse ya da sertifika yukarıdaki nedenlerle sabitlenemiyorsa kurulum durur. Kontrolü sormadan kapatmak: Windows `-SkipCertificateCheck`, Linux `--skip-certificate-check`. Uyarı yine yazılır, onay sorulmaz. Linux'ta `--trusted-cert-sha256` ve `--skip-certificate-check` birlikte verilirse kurulum hata verip durur. Sistemce güvenilen sertifikada bu seçenekler yok sayılır.
 
 Parmak izi menüdeki "SHA-256" satırında görünür; değerini Jenkins yöneticisinden doğrulayın.
 
@@ -83,21 +63,11 @@ sudo JENKINS_SECRET=<secret> bash install-jenkins-agent.sh --url https://jenkins
 
 Yeniden çalıştırma:
 
-- Aynı sertifika zaten sabitliyse (truststore içindeki parmak izi eşleşiyorsa) mevcut `truststore.p12` kullanılır, soru sorulmaz.
-- Mod değişirse eski `truststore.p12` silinir (sabitlemeden kontrol kapatmaya ya da tam tersine geçişte).
-- Kök CA sabitlendiyse yalnızca CA değişince, sitenin kendi sertifikası sabitlendiyse yenilenince de script
-  tekrar çalıştırılmalı; aksi halde agent Jenkins'e bağlanamaz. Windows'ta agent sabitlenmiş sertifikayla
-  hata verip çıkarsa wrapper `agent.log` dosyasına WARN yazar.
+Aynı sertifika zaten sabitliyse (truststore içindeki parmak izi eşleşiyorsa) mevcut `truststore.p12` kullanılır, soru sorulmaz. Mod değişirse eski `truststore.p12` silinir (sabitlemeden kontrol kapatmaya ya da tam tersine geçişte). Kök CA sabitlendiyse yalnızca CA değişince, sitenin kendi sertifikası sabitlendiyse yenilenince de script tekrar çalıştırılmalı; aksi halde agent Jenkins'e bağlanamaz. Windows'ta agent sabitlenmiş sertifikayla hata verip çıkarsa wrapper `agent.log` dosyasına WARN yazar.
 
 Güvenlik ve proxy:
 
-- Sertifika kontrolünü kapatmak, ağı dinleyen birinin Jenkins gibi davranıp secret'ı almasına ve agent'a iş
-  göndermesine izin verir. Tercih sırası: kurum kök CA'sını sisteme yüklemek, olmazsa parmak izi ile sabitlemek.
-  Kontrolü kapatmak son çaredir.
-- Java sistem proxy'sini kullanmaz. Araya TLS inceleyen bir proxy varsa script'in gördüğü sertifika ile agent'in
-  göreceği sertifika farklı olabilir ve sabitlenen sertifika eşleşmeyebilir. Linux'ta sertifika `openssl s_client`
-  ile doğrudan alınır; bu araç proxy ortam değişkenlerini kullanmaz. Proxy tanımlıysa (Windows: sistem proxy'si,
-  Linux: `https_proxy`/`HTTPS_PROXY`) ve sertifika doğrulanamıyorsa script bu konuda uyarı verir.
+Sertifika kontrolünü kapatmak, ağı dinleyen birinin Jenkins gibi davranıp secret'ı almasına ve agent'a iş göndermesine izin verir. Tercih sırası: kurum kök CA'sını sisteme yüklemek, olmazsa parmak izi ile sabitlemek. Kontrolü kapatmak son çaredir. Java sistem proxy'sini kullanmaz. Araya TLS inceleyen bir proxy varsa script'in gördüğü sertifika ile agent'in göreceği sertifika farklı olabilir ve sabitlenen sertifika eşleşmeyebilir. Linux'ta sertifika `openssl s_client` ile doğrudan alınır; bu araç proxy ortam değişkenlerini kullanmaz. Proxy tanımlıysa (Windows: sistem proxy'si, Linux: `https_proxy`/`HTTPS_PROXY`) ve sertifika doğrulanamıyorsa script bu konuda uyarı verir.
 
 ## Windows
 
@@ -148,6 +118,7 @@ isimli yeni bir klasöre indirir. `-Secret` yeni pencereye taşınmaz, orada tek
 | `-Force` | | Onay sorularına evet der (sertifika sorularına demez) |
 | `-TrustedCertThumbprint` | | Windows'un doğrulayamadığı Jenkins sertifikasının SHA-256 parmak izi; eşleşirse sormadan sabitlenir |
 | `-SkipCertificateCheck` | | Jenkins sertifikası hiç doğrulanmaz (güvensiz); sormaz |
+| `-ReplaceExistingTask` | | `-NonInteractive` ile elle eklenmiş Jenkins görevlerini de sormadan siler |
 | `-Uninstall` | | Kurulumu kaldırır |
 
 Örnek, soru sormadan kurulum:
@@ -171,7 +142,7 @@ dosyası varsa `-NonInteractive` ile mevcut dosya kullanılır.
 | 5/8 | Java | Aşağıya bakın |
 | 6/8 | `agent.jar` | `<JenkinsUrl>/jnlpJars/agent.jar` adresinden indirilir; dosya varsa güncelleme sorulur. Sabitleme seçildiyse `truststore.p12` bu adımda yazılır |
 | 7/8 | Secret | Ekranda gösterilmeden sorulur; dosya zaten varsa mevcut dosya kullanılabilir |
-| 8/8 | Zamanlanmış görev | Görev oluşturulur, başlatılır ve durumu gösterilir |
+| 8/8 | Zamanlanmış görev | Görev oluşturulup başlatılır, durumu gösterilir |
 
 ### Java seçenekleri
 
@@ -185,13 +156,7 @@ Ağ (UNC) yolları kabul edilmez; zamanlanmış görev bu yollara erişemeyebili
 
 ### Zamanlanmış görev
 
-- Adı: `JenkinsAgent-<AgentName>`. Aynı isimde görev varsa önce kaldırılır.
-- Çalıştırdığı komut: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<InstallDir>\start-agent.ps1"`
-- Tetikleyiciler: sistem açılışı ve kurulum anından itibaren süresiz olarak dakikada bir.
-- Ayarlar: süre sınırı yok, yeni örnek başlatılmaz (`IgnoreNew`), kaçırılan çalıştırma hemen yapılır,
-  pilde de çalışır, hata olursa 1 dakika arayla 3 kez tekrar dener.
-- `SYSTEM` için en yüksek yetkiyle, kullanıcı hesabı için parola ile kaydedilir.
-  Kullanıcı hesabının "Log on as a batch job" hakkı olmalıdır.
+Adı: `JenkinsAgent-<AgentName>`. Aynı isimde görev varsa önce kaldırılır. Çalıştırdığı komut: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<InstallDir>\start-agent.ps1"`. Tetikleyiciler: sistem açılışı ve kurulum anından itibaren süresiz olarak dakikada bir. Ayarlar: süre sınırı yok, yeni örnek başlatılmaz (`IgnoreNew`), kaçırılan çalıştırma hemen yapılır, pilde de çalışır, hata olursa 1 dakika arayla 3 kez tekrar dener. `SYSTEM` için en yüksek yetkiyle, kullanıcı hesabı için parola ile kaydedilir. Kullanıcı hesabının "Log on as a batch job" hakkı olmalıdır.
 
 `start-agent.ps1` kurulum sırasında üretilir. Bu agent için çalışan bir `java.exe` varsa (komut satırında
 `agent.jar` ve `-name <AgentName>` geçen süreç) hiçbir şey yapmadan çıkar. Yoksa Java'yı ön planda
@@ -200,8 +165,10 @@ başlamaz ve agent kapanırsa en geç bir dakika içinde tekrar başlar.
 
 Loglar:
 
-- `<InstallDir>\agent.log`: wrapper'ın başlatma/çıkış kayıtları. 1 MB'ı geçince son 200 satır tutulur.
-- `<WorkDir>\remoting\logs`: agent'ın kendi logları.
+`<InstallDir>\agent.log`: wrapper'ın başlatma/çıkış kayıtları. 1 MB'ı geçince son 200 satır tutulur. `<WorkDir>\remoting\logs`: agent'ın kendi logları.
+
+Java'nın konsol çıktısı `<InstallDir>\agent-java.log` dosyasına yazılır. Dosya 10 MB'ı geçince
+`.1` uzantısıyla saklanır, yani en fazla yaklaşık 20 MB yer kaplar.
 
 ### Kaldırma
 
@@ -284,17 +251,11 @@ girebilirsiniz. Her durumda sürümün 17 veya üstü olduğu kontrol edilir.
 | 6/9 Java | Java seçilir ve kontrol edilir; sabitleme seçildiyse `truststore.p12` bu adımda yazılır |
 | 7/9 agent.jar | İndirilir (sabitlenmiş sertifika ile ya da kontrol kapalıysa `-k` ile); dosya varsa güncelleme sorulur |
 | 8/9 Secret | Ekranda gösterilmeden okunur ve `/etc/jenkins-agent/<name>.secret` dosyasına yazılır |
-| 9/9 systemd servisi | Unit yazılır, etkinleştirilir ve başlatılır |
+| 9/9 systemd servisi | Unit yazılıp etkinleştirilir, servis başlatılır |
 
 ### systemd servisi
 
-- Unit dosyası: `/etc/systemd/system/jenkins-agent-<name>.service`
-- `User=<user>`, `WorkingDirectory=<work-dir>`, `Restart=always`, `RestartSec=10`
-- Komut: `java -jar agent.jar -url ... -name ... -secret @/etc/jenkins-agent/<name>.secret -webSocket -workDir ...`
-  Sistem Java deposu kullanılıyorsa komuta `-Djavax.net.ssl.trustStore=<cacerts>` ve parola eklenir; sertifika
-  sabitlendiyse `truststore.p12` parametreleri, kontrol kapatıldıysa `-noCertificateCheck` eklenir (bu durumda her
-  başlatmada WARN yazılır).
-- Servis etkinleştirilir ve başlatılır.
+Unit dosyası: `/etc/systemd/system/jenkins-agent-<name>.service`. `User=<user>`, `WorkingDirectory=<work-dir>`, `Restart=always`, `RestartSec=10`. Komut: `java -jar agent.jar -url ... -name ... -secret @/etc/jenkins-agent/<name>.secret -webSocket -workDir ...` Sistem Java deposu kullanılıyorsa komuta `-Djavax.net.ssl.trustStore=<cacerts>` ve parola eklenir; sertifika sabitlendiyse `truststore.p12` parametreleri, kontrol kapatıldıysa `-noCertificateCheck` eklenir (bu durumda her başlatmada WARN yazılır). Servis etkinleştirilir ve başlatılır.
 
 ```bash
 systemctl status jenkins-agent-build-01
@@ -318,20 +279,7 @@ bash linux/install-jenkins-agent.sh --self-test
 
 ## Güvenlik notları
 
-- Secret hiçbir zaman zamanlanmış görevin ya da systemd servisinin komut satırına yazılmaz. Agent'a
-  `-secret @<dosya>` ile dosya yolu verilir.
-- Windows: `secret.txt` dosyasında yetki mirası kapatılır; sadece `SYSTEM`, `Administrators` ve görev hesabı
-  erişebilir. `start-agent.ps1`, `agent.jar` ve indirilen Java klasörü de aynı şekilde kısıtlanır (görev
-  hesabı sadece okuyup çalıştırabilir); böylece standart kullanıcılar SYSTEM olarak çalışan dosyaları
-  değiştiremez. Kurulum ve çalışma klasörünün kendisi sadece script tarafından oluşturulduysa kısıtlanır;
-  var olan bir klasörün yetkilerine dokunulmaz.
-- Linux: secret `/etc/jenkins-agent/<name>.secret` dosyasında, sahibi servis kullanıcısı ve izni `600`.
-  Sabitleme modunda `truststore.p12` de aynı şekilde servis kullanıcısına ait ve izni `600`'dür.
-  Kurulum dizini root'a aittir; servis kullanıcısı sadece çalışma dizinine yazabilir.
-- Secret etkileşimli modda ekranda gösterilmeden okunur.
-- Java ve `agent.jar` HTTPS üzerinden indirilir. İndirilen dosyaların imza kontrolü yapılmaz.
-- Sertifika kontrolü kapatılırsa secret, ağı dinleyen biri tarafından ele geçirilebilir. Ayrıntı için bkz.
-  [HTTPS sertifikası](#https-sertifikası).
+Secret hiçbir zaman zamanlanmış görevin ya da systemd servisinin komut satırına yazılmaz. Agent'a `-secret @<dosya>` ile dosya yolu verilir. Windows: `secret.txt` dosyasında yetki mirası kapatılır; sadece `SYSTEM`, `Administrators` ve görev hesabı erişebilir. `start-agent.ps1`, `agent.jar` ve indirilen Java klasörü de aynı şekilde kısıtlanır (görev hesabı sadece okuyup çalıştırabilir); böylece standart kullanıcılar SYSTEM olarak çalışan dosyaları değiştiremez. Kurulum ve çalışma klasörünün kendisi sadece script tarafından oluşturulduysa kısıtlanır; var olan bir klasörün yetkilerine dokunulmaz. Linux: secret `/etc/jenkins-agent/<name>.secret` dosyasında, sahibi servis kullanıcısı ve izni `600`. Sabitleme modunda `truststore.p12` de aynı şekilde servis kullanıcısına ait ve izni `600`'dür. Kurulum dizini root'a aittir; servis kullanıcısı sadece çalışma dizinine yazabilir. Secret etkileşimli modda ekranda gösterilmeden okunur. Java ve `agent.jar` HTTPS üzerinden indirilir. İndirilen dosyaların imza kontrolü yapılmaz. Sertifika kontrolü kapatılırsa secret, ağı dinleyen biri tarafından ele geçirilebilir. Ayrıntı için bkz. [HTTPS sertifikası](#https-sertifikası).
 
 ## Yapılan kontroller
 

@@ -43,7 +43,9 @@ param(
     # Windows'un dogrulayamadigi Jenkins sertifikasini sormadan sabitle (SHA-256, hex).
     [string] $TrustedCertThumbprint,
     # Jenkins sertifikasi hic dogrulanmaz. Guvensiz, sadece son care.
-    [switch] $SkipCertificateCheck
+    [switch] $SkipCertificateCheck,
+    # -NonInteractive ile: elle eklenmis/eski Jenkins agent gorevlerini de sormadan sil.
+    [switch] $ReplaceExistingTask
 )
 
 $ScriptUrl = 'https://raw.githubusercontent.com/iso-bt/Jenkins-Agent-Installer/master/windows/Install-JenkinsAgent.ps1'
@@ -189,8 +191,11 @@ using System;
 using System.IO;
 using System.Net;
 using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 
 public class JenkinsAgentTlsProbe {
     public bool Trusted;
@@ -279,11 +284,62 @@ public static class JenkinsAgentTls {
             input.CopyTo(output);
         }
     }
+
+    // WebSocket el sikismasi: sadece durum satiri ve basliklar okunur, baglanti hemen kapatilir.
+    // trustMode: Windows (normal dogrulama), Pinned (pinnedSha256 ile), Insecure (dogrulama yok).
+    public static string WebSocketHandshake(string url, string nodeName, string secret, string capability, string trustMode, string pinnedSha256) {
+        // Baslik enjeksiyonu: kontrol karakteri (CR, LF dahil) iceren deger istege yazilmaz.
+        foreach (char c in nodeName + secret) {
+            if (Char.IsControl(c)) throw new ArgumentException("Node adi veya secret kontrol karakteri iceremez.");
+        }
+        Uri uri = new Uri(url);
+        using (TcpClient client = new TcpClient()) {
+            IAsyncResult connect = client.BeginConnect(uri.DnsSafeHost, uri.Port, null, null);
+            if (!connect.AsyncWaitHandle.WaitOne(30000)) throw new TimeoutException("Baglanti zaman asimina ugradi: " + uri.Authority);
+            client.EndConnect(connect);
+            client.ReceiveTimeout = 30000;
+            client.SendTimeout = 30000;
+            Stream stream = client.GetStream();
+            if (uri.Scheme == Uri.UriSchemeHttps) {
+                SslStream ssl = new SslStream(stream, false, delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errors) {
+                    if (trustMode == "Insecure") return true;
+                    if (trustMode == "Pinned") return IsPinnedChainValid(chain, errors, pinnedSha256);
+                    return errors == SslPolicyErrors.None;
+                });
+                // SecurityProtocolType ve SslProtocols degerleri ayni; script Tls12'yi acik tutuyor.
+                ssl.AuthenticateAsClient(uri.DnsSafeHost, null, (SslProtocols)(int)ServicePointManager.SecurityProtocol, false);
+                stream = ssl;
+            }
+            byte[] key = new byte[16];
+            using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) { rng.GetBytes(key); }
+            string request = "GET " + uri.PathAndQuery + " HTTP/1.1\r\n" +
+                "Host: " + uri.Authority + "\r\n" +
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+                "Sec-WebSocket-Key: " + Convert.ToBase64String(key) + "\r\nSec-WebSocket-Version: 13\r\n" +
+                "Node-Name: " + nodeName + "\r\nSecret: " + secret + "\r\n" +
+                "X-Remoting-Capability: " + capability + "\r\n\r\n";
+            byte[] data = Encoding.ASCII.GetBytes(request);
+            stream.Write(data, 0, data.Length);
+            stream.Flush();
+            StringBuilder response = new StringBuilder();
+            int b;
+            while (response.Length < 16384 && (b = stream.ReadByte()) >= 0) {
+                response.Append((char)b);
+                if (response.Length >= 4 && response.ToString(response.Length - 4, 4) == "\r\n\r\n") break;
+            }
+            stream.Dispose();
+            return response.ToString();
+        }
+    }
 }
 '@
 
 function Initialize-TlsHelper {
     if (-not ('JenkinsAgentTls' -as [type])) { Add-Type -TypeDefinition $TlsHelperSource -IgnoreWarnings -WarningAction SilentlyContinue }
+    # Add-Type bir oturumda tipi yeniden tanimlayamaz; eski surumden kalan tipte yeni metotlar yoktur.
+    if (-not [JenkinsAgentTls].GetMethod('WebSocketHandshake')) {
+        throw 'Bu PowerShell oturumunda scriptin eski bir surumu yuklu. Yeni bir PowerShell penceresinde tekrar calistirin.'
+    }
 }
 
 function ConvertTo-Thumbprint([string] $Value) {
@@ -350,6 +406,7 @@ function Show-Certificate([byte[]] $Data) {
     Write-Info "Veren      : $($cert.Issuer)"
     Write-Info ("Gecerlilik : {0:yyyy-MM-dd} - {1:yyyy-MM-dd}" -f $cert.NotBefore, $cert.NotAfter)
     Write-Info "SHA-256    : $([JenkinsAgentTls]::GetSha256($Data))"
+    Write-Info "SHA-1      : $($cert.Thumbprint)"
     if (-not (Test-IsSelfIssued $cert.Subject $cert.Issuer)) {
         Write-Warn 'Kok sertifika alinamadi; sitenin kendi sertifikasi sabitlenecek. Sertifika yenilenince bu script tekrar calistirilmali.'
     }
@@ -463,6 +520,51 @@ function Get-TrustArgument([string] $TrustMode, [string] $TrustStore, [string] $
     $windows = @('-Djavax.net.ssl.trustStoreType=Windows-ROOT')
     if ($TrustMode -eq 'Insecure') { return @{ Java = $windows; Agent = @('-noCertificateCheck') } }
     return @{ Java = $windows; Agent = @() }
+}
+
+# agent.jar'in /wsagents/ isteginde gonderdigi baslik: on ek + Java serilestirilmis hudson.remoting.Capability (mask 0x1FE).
+$RemotingCapability = '<===[JENKINS REMOTING CAPACITY]===>rO0ABXNyABpodWRzb24ucmVtb3RpbmcuQ2FwYWJpbGl0eQAAAAAAAAABAgABSgAEbWFza3hwAAAAAAAAAf4='
+
+function Get-WebSocketCheckResult([string] $Response) {
+    # Ham yanittan (durum satiri + basliklar) sonuc ve cozum onerisi uretir.
+    $code = 0
+    if ($Response -match '^HTTP/\d(?:\.\d)?\s+(\d{3})') { $code = [int] $Matches[1] }
+    $proxyHint = "Araya giren proxy (IIS, nginx, F5 vb.) WebSocket'i gecirmiyor olabilir: /wsagents/ icin Upgrade ve Connection basliklari iletilmeli. Jenkins URL'sini de kontrol edin."
+    if ($code -eq 101) {
+        if ($Response -match '(?im)^X-Remoting-Capability:') { return @{ Ok = $true; Code = $code; Message = 'WebSocket on kontrolu basarili (101).' } }
+        return @{ Ok = $false; Code = $code; Message = "101 geldi ama X-Remoting-Capability basligi yok; proxy basliklari siliyor. $proxyHint" }
+    }
+    if ($code -in 401, 403) {
+        return @{ Ok = $false; Code = $code; Message = "Jenkins baglantiyi reddetti ($code): secret veya node adi yanlis ya da bu node'a baska bir agent zaten bagli. Jenkins > Nodes sayfasindaki secret'i ve node adini kontrol edin." }
+    }
+    if ($code -eq 0) { return @{ Ok = $false; Code = $code; Message = "Gecerli bir HTTP yaniti alinamadi. $proxyHint" } }
+    if ($code -eq 404) { return @{ Ok = $false; Code = $code; Message = "WebSocket istegi kabul edilmedi (404). Bu adla bir node Jenkins'te yok ya da: $proxyHint" } }
+    if (($code -in 400, 502) -or ($Response -match '(?im)^Content-Type:\s*text/html')) {
+        return @{ Ok = $false; Code = $code; Message = "WebSocket istegi kabul edilmedi ($code). $proxyHint" }
+    }
+    return @{ Ok = $false; Code = $code; Message = "Beklenmeyen yanit kodu: $code." }
+}
+
+function Test-AgentWebSocket([string] $Url, [string] $Name, [string] $SecretPath, $Trust) {
+    # Agent baslamadan once yapilir: Jenkins bagli node'a ikinci baglantiyi reddeder. 101 gelirse
+    # baglanti hemen kapanir; Jenkins kanal kurulumunu tamamlayamaz, node online olmaz.
+    # Basarisizlik kurulumu durdurmaz, sadece uyarir. Secret ekrana/loga yazilmaz.
+    Initialize-TlsHelper
+    $pin = ''
+    if ($Trust.Mode -eq 'Pinned') { $pin = [JenkinsAgentTls]::GetSha256($Trust.Certificate) }
+    try {
+        $secretText = [IO.File]::ReadAllText($SecretPath).Trim()
+        $response = [JenkinsAgentTls]::WebSocketHandshake($Url + 'wsagents/', $Name, $secretText, $RemotingCapability, $Trust.Mode, $pin)
+        $result = Get-WebSocketCheckResult $response
+    } catch {
+        $result = @{ Ok = $false; Message = "WebSocket on kontrolu yapilamadi: $($_.Exception.GetBaseException().Message)" }
+    }
+    if ($result.Ok) {
+        Write-Ok $result.Message
+        return
+    }
+    Write-Warn "UYARI: $($result.Message)"
+    Write-Warn 'Kurulum devam ediyor. Agent baglanmazsa agent-java.log dosyasina bakin.'
 }
 
 function Install-Temurin([int] $Version, [string] $JavaRoot, $Identity) {
@@ -636,6 +738,55 @@ function Stop-AgentProcess([string] $Name) {
     }
 }
 
+function Hide-Secret([string] $CommandLine) {
+    # Komut satirindaki secret'i maskeler: "-secret x" ve 64 haneli hex (eski konumsal kullanim).
+    $text = $CommandLine -replace '(?i)(-secret\s+)("[^"]*"|\S+)', '$1***'
+    return ($text -replace '\b[0-9a-fA-F]{64}\b', '***')
+}
+
+function Test-IsNodeAgentCommandLine([string] $CommandLine, [string] $Name) {
+    # -name ile ya da eski yontemle (-jnlpUrl .../computer/<ad>/...) bu node icin baslatilmis agent.jar.
+    if ("$CommandLine" -notmatch 'agent\.jar') { return $false }
+    return (($CommandLine -match (Get-AgentNamePattern $Name)) -or ($CommandLine -match ('/computer/{0}/' -f [regex]::Escape($Name))))
+}
+
+function Test-IsOwnAgentCommandLine([string] $CommandLine, [string] $Name, [string] $AgentJar) {
+    # Bu kurulumun agent.jar'i ve -name ile calisan surec; yeniden kurulumda sormadan durdurulur.
+    return (("$CommandLine".IndexOf($AgentJar, [StringComparison]::OrdinalIgnoreCase) -ge 0) -and ($CommandLine -match (Get-AgentNamePattern $Name)))
+}
+
+function Stop-ExistingAgentProcess([string] $Name, [string] $AgentJar) {
+    # Yabanci surecler (elle baslatilmis, baska klasorden) -Force ile de sormadan durdurulmaz.
+    $Force = $false
+    $processes = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe'" |
+        Where-Object { Test-IsNodeAgentCommandLine $_.CommandLine $Name })
+    foreach ($process in $processes) {
+        if (Test-IsOwnAgentCommandLine $process.CommandLine $Name $AgentJar) {
+            Write-Info "Agent java sureci durduruluyor (PID $($process.ProcessId))"
+            Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+            continue
+        }
+        Write-Warn "'$Name' icin bu kurulum disinda baslatilmis bir java sureci calisiyor (PID $($process.ProcessId)):"
+        Write-Warn "  $(Hide-Secret $process.CommandLine)"
+        if (Confirm-Choice 'Bu surec durdurulsun mu?' $false) {
+            Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+            Write-Info "Durduruldu (PID $($process.ProcessId))."
+        } else {
+            Write-Warn "Durdurulmadi. Ayni node icin iki agent olursa Jenkins baglantilardan birini reddeder; bu surec calistikca yeni agent baglanamayabilir (Stop-Process -Id $($process.ProcessId))."
+        }
+    }
+}
+
+function Limit-LogFile([string] $Path, [long] $MaxBytes) {
+    # Sinir asilinca tek yedek (.1) tutulur; dosya basina en fazla yaklasik 2 x MaxBytes. Hata yazmayi engellemez.
+    try {
+        $file = New-Object IO.FileInfo($Path)
+        if ($file.Exists -and $file.Length -gt $MaxBytes) { Move-Item -LiteralPath $Path -Destination ($Path + '.1') -Force -ErrorAction Stop }
+    } catch {
+        # Dosya kilitliyse bir sonraki satirda tekrar denenir.
+    }
+}
+
 function ConvertTo-PsLiteral([string] $Value) {
     return "'" + $Value.Replace("'", "''") + "'"
 }
@@ -686,6 +837,7 @@ $AgentJar   = __AGENT_JAR__
 $SecretFile = __SECRET_FILE__
 $WorkDir    = __WORK_DIR__
 $LogPath    = __LOG_PATH__
+$JavaLogPath = __JAVA_LOG_PATH__
 # Windows | Pinned (kurulumda sabitlenen sertifika, truststore) | Insecure (sertifika kontrolu yok)
 $TrustMode  = __TRUST_MODE__
 $TrustStore = __TRUST_STORE__
@@ -693,6 +845,7 @@ $TrustStorePassword = __TRUST_STORE_PASSWORD__
 
 $MaxLogBytes  = 1MB
 $KeepLogLines = 200
+$MaxJavaLogBytes = 10MB
 
 function Write-Log([string] $Message) {
     try {
@@ -723,7 +876,13 @@ if (-not (Test-Path -LiteralPath $JavaExe)) {
     exit 1
 }
 
-Write-Log ("START '{0}' icin agent calismiyor, baslatiliyor: {1}" -f $AgentName, $JavaExe)
+function Add-JavaLog([string] $Line) {
+    # Her satirda boyut kontrolu: agent uzun sure calissa da log sinirli kalir.
+    Limit-LogFile $JavaLogPath $MaxJavaLogBytes
+    try { [IO.File]::AppendAllText($JavaLogPath, $Line + "`r`n") } catch { }
+}
+
+Write-Log ("START '{0}' icin agent calismiyor, baslatiliyor: {1} (java ciktisi: {2})" -f $AgentName, $JavaExe, $JavaLogPath)
 
 $trust = Get-TrustArgument $TrustMode $TrustStore $TrustStorePassword
 if ($TrustMode -eq 'Insecure') {
@@ -740,7 +899,8 @@ $javaArgs = @($trust.Java) + @(
 ) + @($trust.Agent)
 
 $ErrorActionPreference = 'Continue'
-& $JavaExe @javaArgs
+# Boru java'yi on planda tutar; stderr satirlari "$_" ile duz metne cevrilir.
+& $JavaExe @javaArgs 2>&1 | ForEach-Object { Add-JavaLog "$_" }
 $code = $LASTEXITCODE
 
 Write-Log ("EXIT '{0}' java cikis kodu {1}" -f $AgentName, $code)
@@ -752,7 +912,7 @@ exit $code
 
 function New-WrapperScript {
     param([string] $AgentName, [string] $JenkinsUrl, [string] $JavaExe, [string] $InstallDir, [string] $WorkDir, [string] $TrustMode = 'Windows')
-    $functions = @('Get-AgentNamePattern', 'Get-AgentProcess', 'Get-TrustArgument') | ForEach-Object {
+    $functions = @('Get-AgentNamePattern', 'Get-AgentProcess', 'Get-TrustArgument', 'Limit-LogFile') | ForEach-Object {
         "function $_ {`r`n" + (Get-Item "function:$_").ScriptBlock.ToString().Trim() + "`r`n}"
     }
     $values = @{
@@ -763,6 +923,7 @@ function New-WrapperScript {
         '__SECRET_FILE__' = (Join-Path $InstallDir 'secret.txt')
         '__WORK_DIR__'    = $WorkDir
         '__LOG_PATH__'    = (Join-Path $InstallDir 'agent.log')
+        '__JAVA_LOG_PATH__' = (Join-Path $InstallDir 'agent-java.log')
         '__TRUST_MODE__'  = $TrustMode
         '__TRUST_STORE__' = (Join-Path $InstallDir $TrustStoreFile)
         '__TRUST_STORE_PASSWORD__' = $TrustStorePassword
@@ -778,6 +939,50 @@ function Remove-AgentTask([string] $TaskName) {
     Write-Info "Mevcut gorev kaldiriliyor: $TaskName"
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+}
+
+function Test-IsJenkinsTask($Task) {
+    $text = $Task.TaskName + ' ' + ((@($Task.Actions) | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' ')
+    return ($text -match 'agent\.jar|jenkins|start-agent')
+}
+
+function Get-TaskCommandText($Task) {
+    return (Hide-Secret ((@($Task.Actions) | ForEach-Object { ("$($_.Execute) $($_.Arguments)").Trim() }) -join ' ; '))
+}
+
+function Resolve-ExistingAgentTask([string] $TaskName, [string] $Name) {
+    # Kendi gorevi ve komutundan bu node'a ait oldugu anlasilan gorevler silinebilir; diger Jenkins
+    # gorevleri sadece etkilesimli modda tek tek sorulur, etkilesimsiz modda hic silinmez.
+    # Bu scriptin baska node'lar icin kurdugu JenkinsAgent-* gorevleri listelenmez.
+    $replaceOwn = [bool] $Force
+    $Force = $false
+    $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+        $isOwn = ($_.TaskPath -eq '\') -and ($_.TaskName -eq $TaskName)
+        $isOtherNode = ($_.TaskPath -eq '\') -and ($_.TaskName -like 'JenkinsAgent-*') -and -not $isOwn
+        $isOwn -or ((-not $isOtherNode) -and (Test-IsJenkinsTask $_))
+    })
+    foreach ($task in $tasks) {
+        $isOwn = ($task.TaskPath -eq '\') -and ($task.TaskName -eq $TaskName)
+        $command = (@($task.Actions) | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' '
+        $isNodeTask = Test-IsNodeAgentCommandLine $command $Name
+        Write-Info ("Mevcut gorev: {0}{1}  Durum: {2}" -f $task.TaskPath, $task.TaskName, $task.State)
+        Write-Info "  Komut: $(Get-TaskCommandText $task)"
+        if ($isOwn) {
+            $replace = $replaceOwn -or (Confirm-Choice 'Bu gorev silinsin ve yenisi eklensin mi?' $true)
+        } elseif ($isNodeTask) {
+            $replace = $ReplaceExistingTask -or (Confirm-Choice "Bu gorev '$Name' icin agent baslatiyor. Silinsin ve yerine bu kurulumun gorevi eklensin mi?" $false)
+        } else {
+            $replace = Confirm-Choice "Bu gorevin '$Name' ile ilgisi dogrulanamadi. Yine de silinsin mi?" $false
+        }
+        if (-not $replace) {
+            if ($isOwn) { throw "Mevcut '$TaskName' gorevi korunuyor; ayni adla yeni gorev eklenemedigi icin kurulum durduruldu." }
+            Write-Warn "Gorev birakildi: $($task.TaskPath)$($task.TaskName). Ayni node icin agent baslatiyorsa Jenkins baglantilardan birini reddeder."
+            continue
+        }
+        Write-Info "Gorev kaldiriliyor: $($task.TaskPath)$($task.TaskName)"
+        Stop-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -Confirm:$false
+    }
 }
 
 function Register-AgentTask {
@@ -910,8 +1115,8 @@ function Invoke-Install {
     # Calisan agent agent.jar'i kilitler; eski gorev ve java jar guncellenmeden once durdurulur.
     # Eski ayarlarla calisan java kalirsa wrapper yenisini de baslatmaz.
     $taskName = Get-TaskName $name
-    Remove-AgentTask $taskName
-    Stop-AgentProcess $name
+    Resolve-ExistingAgentTask -TaskName $taskName -Name $name
+    Stop-ExistingAgentProcess -Name $name -AgentJar (Join-Path $installPath 'agent.jar')
 
     Write-Step 6 'agent.jar'
     Set-TrustStore -Trust $trust -JavaExe $javaExe -Path $trustStorePath -Identity $identity
@@ -929,6 +1134,7 @@ function Invoke-Install {
     Write-Ok "Secret dosyasi: $secretPath"
 
     Write-Step 8 'Zamanlanmis gorev'
+    Test-AgentWebSocket -Url $url -Name $name -SecretPath $secretPath -Trust $trust
     $wrapperPath = Join-Path $installPath 'start-agent.ps1'
     $wrapper = New-WrapperScript -AgentName $name -JenkinsUrl $url -JavaExe $javaExe -InstallDir $installPath -WorkDir $workPath -TrustMode $trust.Mode
     New-LockedFile -Path $wrapperPath -Identity $identity -Rights 'ReadAndExecute'
@@ -940,6 +1146,7 @@ function Invoke-Install {
     Write-Host ''
     Write-Ok 'Kurulum tamamlandi.'
     Write-Info "Wrapper logu : $(Join-Path $installPath 'agent.log')"
+    Write-Info "Java ciktisi : $(Join-Path $installPath 'agent-java.log')"
     Write-Info "Remoting logu: $(Join-Path $workPath 'remoting\logs')"
 }
 

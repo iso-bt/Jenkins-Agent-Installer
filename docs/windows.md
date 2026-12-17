@@ -102,7 +102,7 @@ sorularda boş Enter varsayılanı kabul eder.
 | 5/8 Java | Java seçimi (aşağıda) | Varsayılan `1`: Temurin 25 indir. |
 | 6/8 agent.jar | `agent.jar zaten var, guncellensin mi?` (dosya varsa) | Varsayılan Evet. Sabitleme seçildiyse `truststore.p12` bu adımda yazılır. |
 | 7/8 Secret | `Secret` (ekranda gösterilmez) | Mevcut `secret.txt` varsa `Mevcut secret dosyasi kullanilsin mi?` sorulur, varsayılan Evet. |
-| 8/8 Zamanlanmış görev | Soru yok | Görev oluşturulur, başlatılır ve durumu 5 saniye sonra gösterilir. |
+| 8/8 Zamanlanmış görev | Soru yok | Görev oluşturulup başlatılır, durumu 5 saniye sonra gösterilir. |
 
 5. adımdaki Java seçimi:
 
@@ -112,9 +112,7 @@ sorularda boş Enter varsayılanı kabul eder.
 3) Java klasorunu pencereden sec
 ```
 
-- **1 (indir):** Adoptium API'den Temurin JRE indirilir (JRE yoksa JDK) ve `<kurulum klasoru>\java` altına açılır.
-- **2 (yol yaz):** JAVA_HOME klasörü, `bin` klasörü ya da doğrudan `java.exe` yolu girilir.
-- **3 (pencereden seç):** Klasör seçme penceresi açılır. Pencere açılamazsa (ör. Server Core) yol elle sorulur.
+**1 (indir):** Adoptium API'den Temurin JRE indirilir (JRE yoksa JDK) ve `<kurulum klasoru>\java` altına açılır. **2 (yol yaz):** JAVA_HOME klasörü, `bin` klasörü ya da doğrudan `java.exe` yolu girilir. **3 (pencereden seç):** Klasör seçme penceresi açılır. Pencere açılamazsa (ör. Server Core) yol elle sorulur.
 
 Her seçenekte `java -version` çalıştırılır ve ana sürüm 17 ya da üstü olmalıdır. Path ve Browse modlarında etkileşimli çalışırken geçersiz sürüm ya da yol verilirse script yeni yol sorar. Download modunda ya da `-NonInteractive` ile kurulum durur. Ağ (UNC) yolları
 kabul edilmez.
@@ -128,6 +126,7 @@ Kurulum sonunda şuna benzer bir özet çıkar:
 
 Kurulum tamamlandi.
   Wrapper logu : C:\jenkins-agent\agent.log
+  Java ciktisi : C:\jenkins-agent\agent-java.log
   Remoting logu: C:\jenkins\remoting\logs
 ```
 
@@ -152,6 +151,7 @@ Kurulum tamamlandi.
 | `-Force` | kapalı | Onay sorularına (agent.jar güncelleme, mevcut secret kullanımı, klasör silme) evet der. Sertifika sorularına demez. |
 | `-TrustedCertThumbprint` | (boş) | Windows'un doğrulayamadığı Jenkins sertifikasının SHA-256 parmak izi. Eşleşirse sormadan sabitlenir. |
 | `-SkipCertificateCheck` | kapalı | Jenkins sertifikası hiç doğrulanmaz. Uyarı yazılır, onay sorulmaz. Güvensiz. |
+| `-ReplaceExistingTask` | kapalı | `-NonInteractive` ile çalışırken elle ya da eski yöntemle eklenmiş Jenkins görevlerini de sormadan siler. Verilmezse bu görevler yalnızca uyarıyla listelenir. |
 | `-Uninstall` | kapalı | Kurulumu kaldırır (bkz. [8](#8-kaldırma)) |
 
 Parametre adları büyük/küçük harf duyarsızdır.
@@ -223,14 +223,7 @@ $cred = Get-Credential -UserName 'CORP\svc-jenkins' -Message 'Zamanlanmis gorev 
 
 Notlar:
 
-- `-RunAsCredential` verilirse hesap adı oradan alınır, `-RunAs` değeri yok sayılır.
-- `-RunAs` verilip `-RunAsCredential` verilmezse ve `-NonInteractive` kullanılmıyorsa parola penceresi açılır.
-  `-NonInteractive` ile bu durumda kurulum hata verir.
-- Hesabın "Log on as a batch job" hakkı olmalıdır (Yerel İlke / Group Policy).
-- Hesap, kurulum ve çalışma klasörlerine okuma/yazma erişimine sahip olmalıdır. Bunun neden önemli olduğu için
-  [7.3](#73-hesap-değiştirme) bölümüne bakın.
-- Otomasyon için scripti yönetici olarak açılmış bir oturumda çalıştırın. Yönetici olmayan bir oturumda
-  script yeni pencere açar ve `-RunAsCredential` taşınmadığı için parola yeniden sorulur.
+`-RunAsCredential` verilirse hesap adı oradan alınır, `-RunAs` değeri yok sayılır. `-RunAs` verilip `-RunAsCredential` verilmezse ve `-NonInteractive` kullanılmıyorsa parola penceresi açılır. `-NonInteractive` ile bu durumda kurulum hata verir. Hesabın "Log on as a batch job" hakkı olmalıdır (Yerel İlke / Group Policy). Hesap, kurulum klasörüne ve çalışma klasörüne okuma/yazma erişimine sahip olmalıdır. Bunun neden önemli olduğu için [7.3](#73-hesap-değiştirme) bölümüne bakın. Otomasyon için scripti yönetici olarak açılmış bir oturumda çalıştırın. Yönetici olmayan bir oturumda script yeni pencere açar ve `-RunAsCredential` taşınmadığı için parola yeniden sorulur.
 
 ### 5.5 Sabitlenmiş sertifika (parmak izi ile)
 
@@ -261,9 +254,7 @@ Bu modda agent `-noCertificateCheck` ile başlar ve her başlatmada `agent.log` 
 .\Install-JenkinsAgent.ps1 -JenkinsUrl https://jenkins.example.com/ -AgentName build-01 -InstallDir 'D:\jenkins\agent' -WorkDir 'D:\jenkins\work' -NonInteractive -Secret (Get-Content -Raw 'C:\secure\build-01.secret')
 ```
 
-- Ağ (UNC, `\\sunucu\paylasim`) yolları kabul edilmez.
-- Yollarda boşluk varsa tırnak kullanın.
-- Mevcut bir klasör verilirse onun izinlerine dokunulmaz (bkz. [7.3](#73-hesap-değiştirme)).
+Ağ (UNC, `\\sunucu\paylasim`) yolları kabul edilmez. Yollarda boşluk varsa tırnak kullanın. Mevcut bir klasör verilirse onun izinlerine dokunulmaz (bkz. [7.3](#73-hesap-değiştirme)).
 
 ### 5.8 Tüm adımları atlayıp yalnızca onaylamak
 
@@ -320,6 +311,7 @@ Sertifika doğrulanamazsa 1/8 adımında bir uyarı yazılır. Sertifika bilgile
   Veren      : CN=Kurum Ara CA, ...
   Gecerlilik : 2025-01-01 - 2027-01-01
   SHA-256    : 0123...ABCD
+  SHA-1      : 89AB...CDEF
   Kok sertifika alinamadi; sitenin kendi sertifikasi sabitlenecek. Sertifika yenilenince bu script tekrar calistirilmali.
   1) Sertifikayi sabitle (onerilen)
   2) Sertifika kontrolunu kapat (guvensiz)
@@ -327,10 +319,7 @@ Sertifika doğrulanamazsa 1/8 adımında bir uyarı yazılır. Sertifika bilgile
   Secim [1]:
 ```
 
-- **1 (sabitle):** Onay sorulur (`Bu sertifikaya guvenilsin mi? [e/H]`). Onaylanırsa sertifika `truststore.p12`
-  dosyasına yazılır. Onay vermezseniz kurulum iptal edilir.
-- **2 (kapat):** Uyarı yazılır ve ayrıca onay sorulur. Onay vermezseniz kurulum iptal edilir.
-- **3 (iptal):** Kurulum durur.
+**1 (sabitle):** Onay sorulur (`Bu sertifikaya guvenilsin mi? [e/H]`). Onaylanırsa sertifika `truststore.p12` dosyasına yazılır. Onay vermezseniz kurulum iptal edilir. **2 (kapat):** Uyarı yazılır ve ayrıca onay sorulur. Onay vermezseniz kurulum iptal edilir. **3 (iptal):** Kurulum durur.
 
 Sertifika zinciri süresi geçmiş, henüz geçerli değil veya bozuksa sabitleme sunulmaz; menüde yalnızca 2 ve 3
 kalır (varsayılan 3). Sertifikayı Jenkins tarafında yenileyin. Bu durumda `-TrustedCertThumbprint` de kabul
@@ -405,12 +394,7 @@ proxy'nin kök CA'sını kurulum öncesi Windows deposuna yüklemek gerekir.
 
 ### 6.7 Yeniden çalıştırmada sertifika
 
-- Aynı sertifika zaten sabitliyse (truststore içindeki parmak izi eşleşiyorsa) mevcut `truststore.p12` kullanılır
-  ve soru sorulmaz.
-- Sabitleme modu değişirse eski `truststore.p12` silinir. Sabitlemeden kontrol kapatmaya ya da tersine
-  geçişte geçerlidir.
-- Kök CA sabitlendiyse yalnızca CA değiştiğinde, sitenin kendi sertifikası sabitlendiyse sertifika
-  yenilendiğinde script yeniden çalıştırılmalıdır. Aksi halde agent Jenkins'e bağlanamaz.
+Aynı sertifika zaten sabitliyse (truststore içindeki parmak izi eşleşiyorsa) mevcut `truststore.p12` kullanılır ve soru sorulmaz. Sabitleme modu değişirse eski `truststore.p12` silinir. Sabitlemeden kontrol kapatmaya ya da tersine geçişte geçerlidir. Kök CA sabitlendiyse yalnızca CA değiştiğinde, sitenin kendi sertifikası sabitlendiyse sertifika yenilendiğinde script yeniden çalıştırılmalıdır. Aksi halde agent Jenkins'e bağlanamaz.
 
 ## 7. Yeniden çalıştırma ve güncelleme
 
@@ -432,6 +416,45 @@ yeniden oluşturulur.
 Güncelleme sırasında çalışan agent durdurulur. Script önce görevi siler, sonra bu agent'a ait `java.exe`
 süreçlerini sonlandırır, sonra `agent.jar`'ı indirir ve görevi yeniden kaydeder.
 
+### 7.1.1 Mevcut görevler ve süreçler
+
+Script, Görev Zamanlayıcı'da bu node'a ait görevi ve adında ya da komutunda `jenkins`, `agent.jar` veya
+`start-agent` geçen diğer görevleri listeler. Her görevin adı ile yolu, durumu, komutu yazılır; komuttaki secret
+`***` olarak gösterilir. Scriptin başka node'lar için kurduğu `JenkinsAgent-*` görevleri listeye girmez.
+
+Kendi görevi için `Bu gorev silinsin ve yenisi eklensin mi?` sorulur. Hayır derseniz kurulum durur, çünkü aynı
+adla ikinci görev eklenemez. Diğer görevlerde varsayılan Hayır'dır; görev olduğu gibi kalır ve bir uyarı yazılır.
+`-NonInteractive` ile kendi görevi sormadan yenilenir, diğerlerine dokunulmaz. `-ReplaceExistingTask` yalnızca
+komutunda `agent.jar` ile `-name build-01` ya da `/computer/build-01/` geçen, yani bu node'a ait olduğu anlaşılan
+görevleri siler. Yedekleme gibi yalnızca adında `jenkins` geçen görevler etkileşimsiz modda hiçbir zaman silinmez.
+Görev silmek java süreçlerini durdurmaz; süreç kararı aşağıdaki kontrolde ayrıca verilir.
+
+Görevden bağımsız çalışan java süreçleri de taranır. Komut satırında `agent.jar` ile birlikte `-name build-01`
+ya da `/computer/build-01/` geçen süreçler bu node'a ait sayılır. Bu kurulumun `agent.jar` dosyasını kullanan
+süreç sormadan durdurulur. Elle başlatılmış ya da başka klasörden çalışan bir süreç bulunursa PID ve maskeli
+komut satırı gösterilir, durdurmak için onay istenir. `-Force` bu soruya evet demez. Böyle bir süreç açık
+kalırsa Jenkins aynı node için ikinci bağlantıyı reddeder.
+
+### 7.1.2 WebSocket ön kontrolü
+
+Görev kaydedilmeden hemen önce script `<JenkinsUrl>/wsagents/` adresine, agent'ın göndereceği başlıklarla
+(`Node-Name`, `Secret`, `X-Remoting-Capability`) bir WebSocket isteği atar. Seçilen sertifika modu aynen
+kullanılır: sabitlenmiş parmak izi ya da kapalı kontrol. Secret ekrana ve loga yazılmaz.
+
+101 dönerse bağlantı hemen kapatılır. Jenkins kanal kurulumunu bitiremediği için node online görünmez; Jenkins
+logunda kısa bir bağlantı hatası kaydı kalabilir. Ön kontrol eski agent durdurulduktan sonra yapılır, bağlı bir
+agent'ı düşürmez. Başka bir agent hâlâ bağlıysa Jenkins 403 döner ve ekrandaki uyarı bu ihtimali de söyler.
+
+| Sonuç | Anlamı |
+| --- | --- |
+| 101 | WebSocket yolu çalışıyor. |
+| 401, 403 | Secret ya da node adı yanlış, veya bu node'a başka bir agent bağlı. |
+| 400, 404, 502 ya da HTML sayfası | Proxy WebSocket'i geçirmiyor (`Upgrade` ve `Connection` başlıkları iletilmeli) ya da URL yanlış. 404 node'un Jenkins'te tanımlı olmadığını da gösterebilir. |
+| 101 ama `X-Remoting-Capability` yok | Araya giren proxy başlıkları siliyor. Sahada görülen `Did not receive X-Remoting-Capability header` hatasının sebebi budur. |
+
+Ön kontrol başarısız olsa da kurulum geri alınmaz, uyarı yazılır ve devam eder. Script art arda çalıştırılabilir:
+görev yenisiyle değiştirilir, aynı sertifika sabitliyse yeniden sorulmaz, truststore baştan yazılır.
+
 ### 7.2 Güncelleme komutu
 
 ```powershell
@@ -452,10 +475,7 @@ Görev hesabı değiştirilirken (ör. `SYSTEM` yerine `CORP\svc-jenkins`) mevcu
 
 Hesap değişiminden sonra şunları kontrol edin:
 
-- Kurulum klasörü ve çalışma klasörü (`C:\jenkins`) yeni hesap tarafından yazılabilmeli (`agent.log` ve remoting
-  logu için).
-- `Download` modunda kullanılan `<kurulum klasörü>\java` klasörü yeni hesap tarafından okunup çalıştırılabilmeli.
-  Bu klasör ilk kurulumda `SYSTEM` için oluşturulduysa izinleri otomatik değişmez.
+Kurulum klasörü ve çalışma klasörü (`C:\jenkins`) yeni hesap tarafından yazılabilmeli (`agent.log` ve remoting logu için). `Download` modunda kullanılan `<kurulum klasörü>\java` klasörü yeni hesap tarafından okunup çalıştırılabilmeli. Bu klasör ilk kurulumda `SYSTEM` için oluşturulduysa izinleri otomatik değişmez.
 
 Bu kontrol yapılmadan gelen "Access denied" hatalarında klasör izinlerini ayarlayın ya da klasörleri silip
 kurulumu yeniden çalıştırın.
@@ -482,9 +502,7 @@ Jenkins'te secret yenilenmişse (ör. node silinip yeniden oluşturulduysa):
 
 Modlar arasında geçiş için yeniden çalıştırın ve yeni kararı verin. Örnekler:
 
-- Sabitlemeden kontrol kapatmaya: `-SkipCertificateCheck` ile çalıştırın. Eski `truststore.p12` silinir.
-- Kontrol kapalıyken sabitlemeye: `-TrustedCertThumbprint <sha256>` ile çalıştırın.
-- Kök CA Windows deposuna eklendiyse hiçbir parametre gerekmez; sertifika `Windows` modunda doğrulanır.
+Sabitlemeden kontrol kapatmaya: `-SkipCertificateCheck` ile çalıştırın. Eski `truststore.p12` silinir. Kontrol kapalıyken sabitlemeye: `-TrustedCertThumbprint <sha256>` ile çalıştırın. Kök CA Windows deposuna eklendiyse hiçbir parametre gerekmez; sertifika `Windows` modunda doğrulanır.
 
 ## 8. Kaldırma
 
@@ -526,10 +544,7 @@ Get-ScheduledTask -TaskName 'JenkinsAgent-build-01' | Select-Object TaskName, St
 Get-ScheduledTask -TaskName 'JenkinsAgent-build-01' | Get-ScheduledTaskInfo | Select-Object LastRunTime, LastTaskResult, NextRunTime
 ```
 
-- `State` görev o an çalışıyorsa `Running` gösterir. Wrapper agent'ı ön planda çalıştırdığı için agent
-  yaşadığı sürece görev `Running` kalır.
-- `LastTaskResult` son çalıştırmanın çıkış kodudur. `0` başarılıdır. Agent kapandıktan sonra görev bitince
-  bu değer agent'ın son çıkış kodunu tutar.
+`State` görev o an çalışıyorsa `Running` gösterir. Wrapper agent'ı ön planda çalıştırdığı için agent yaşadığı sürece görev `Running` kalır. `LastTaskResult` son çalıştırmanın çıkış kodudur. `0` başarılıdır. Agent kapandıktan sonra görev bitince bu değer agent'ın son çıkış kodunu tutar.
 
 ### 9.2 Java süreçleri
 
@@ -548,7 +563,8 @@ Bir agent için beklenen süreç sayısı 1'dir. Birden fazlaysa bkz. [10.6](#10
 | Log | Konum | İçerik |
 | --- | --- | --- |
 | Wrapper logu | `C:\jenkins-agent\agent.log` | Başlatma (`START`), çıkış kodu (`EXIT`), uyarılar (`WARN`), hatalar (`ERROR`). 1 MB'ı geçince son 200 satır tutulur. |
-| Remoting logu | `C:\jenkins\remoting\logs\` | Agent'ın kendi logları: Jenkins'e bağlantı, WebSocket, TLS (PKIX) hataları. |
+| Java çıktısı | `C:\jenkins-agent\agent-java.log` | Java'nın konsol çıktısı (stdout ve stderr). Dosya 10 MB'ı geçince `agent-java.log.1` adıyla saklanır ve yeni dosya açılır; bu kontrol agent çalışırken de yapılır. En fazla yaklaşık 20 MB. |
+| Remoting logu | `C:\jenkins\remoting\logs\` | Agent'ın kendi logları: Jenkins'e bağlantı, WebSocket, TLS (PKIX) hataları. Remoting bunları kendisi döndürür: 10 MB'lık en fazla 5 dosya, toplam 50 MB. |
 
 Son wrapper kayıtlarını görmek için:
 
@@ -563,8 +579,12 @@ $log = Get-ChildItem -LiteralPath 'C:\jenkins\remoting\logs' -File | Sort-Object
 Get-Content -LiteralPath $log.FullName -Tail 100
 ```
 
-Java'nın konsol çıktısı (`System.err` dahil) `agent.log`'a yazılmaz; görev bu çıktıyı yakalamaz. Bağlantı
-hataları için remoting loguna bakın.
+Java'nın konsol çıktısı `agent-java.log` dosyasına gider. PKIX ya da WebSocket el sıkışma hatası remoting
+logunda yoksa önce buraya bakın. `agent.log` içindeki her `START` satırı bu dosyanın yolunu da yazar.
+
+```powershell
+Get-Content -LiteralPath 'C:\jenkins-agent\agent-java.log' -Tail 100
+```
 
 ### 9.4 Yeniden başlatma
 
@@ -647,16 +667,7 @@ javax.net.ssl.SSLHandshakeException: PKIX path building failed: sun.security.pro
 Anlamı: Agent'ın Java'sı Jenkins sertifikasının zincirini doğrulayamıyor. Script'in sertifikayı Windows
 tarafında güvenilir bulması ile Java'nın güvenmesi aynı şey değildir. Olası nedenler:
 
-- **Sertifika değişti (sabitleme modu).** Jenkins sertifikası yenilendi ya da CA değişti. `truststore.p12`
-  eski sertifikayı içerir. Scripti yeniden çalıştırın; script yeni sertifikayı gösterir ve yeniden sorar.
-- **Kök CA Windows deposunda yok, ama sabitleme de yapılmadı.** Eski bir kurulumda kontrol kapatılmış ya da
-  hiç yapılmamış olabilir. Scripti tekrar çalıştırın ve 6.2 menüsünden karar verin.
-- **Ara CA yalnızca Windows deposunda.** Windows zinciri ara CA'yı "Ara Sertifika Yetkilileri" deposundan
-  tamamlayabilir, ancak Java'nın `Windows-ROOT` deposu yalnızca kök deposuna bakar. Sunucu ara CA'yı
-  göndermiyorsa Java doğrulayamaz. Bu durumda sabitleme (`-TrustedCertThumbprint`) ya da kök CA'yı kök
-  deposuna eklemek gerekir. Bu kesin bir teşhis değil, belirtiyle uyuşan bir olasılıktır.
-- **Proxy TLS inceliyor.** Agent proxy'yi kullanmaz; gördüğü sertifika script'inkinden farklı olabilir
-  (bkz. [6.6](#66-proxy-notu)).
+**Sertifika değişti (sabitleme modu).** Jenkins sertifikası yenilendi ya da CA değişti. `truststore.p12` eski sertifikayı içerir. Scripti yeniden çalıştırın; script yeni sertifikayı gösterir ve yeniden sorar. **Kök CA Windows deposunda yok, ama sabitleme de yapılmadı.** Eski bir kurulumda kontrol kapatılmış ya da hiç yapılmamış olabilir. Scripti tekrar çalıştırın ve 6.2 menüsünden karar verin. **Ara CA yalnızca Windows deposunda.** Windows zinciri ara CA'yı "Ara Sertifika Yetkilileri" deposundan tamamlayabilir, ancak Java'nın `Windows-ROOT` deposu yalnızca kök deposuna bakar. Sunucu ara CA'yı göndermiyorsa Java doğrulayamaz. Bu durumda sabitleme (`-TrustedCertThumbprint`) ya da kök CA'yı kök deposuna eklemek gerekir. Bu kesin bir teşhis değil, belirtiyle uyuşan bir olasılıktır. **Proxy TLS inceliyor.** Agent proxy'yi kullanmaz; gördüğü sertifika script'inkinden farklı olabilir (bkz. [6.6](#66-proxy-notu)).
 
 Yapılacaklar sırasıyla: `agent.log` ve remoting logunu kontrol edin, scripti yeniden çalıştırın, menüden
 karar verin. Hata sürüyorsa remoting logundaki `Caused by` satırlarının tamamına bakın.
@@ -683,12 +694,7 @@ Kontrolü kapalıysa (`Insecure`) komuta `-noCertificateCheck` eklenir. `start-a
 
 Kurallar:
 
-- `-Djavax.net...` argümanlarını tırnak içine alın. PowerShell tırnaksız noktalı argümanı bozabilir (kodda da
-  bu nedenle tek parça string kullanılıyor).
-- `@` ile başlayan `-secret` değerini tek tırnak içine alın. Tırnaksız `@` PowerShell'de splatting olarak
-  yorumlanabilir.
-- `<java-klasoru>` yerine kurulumdaki gerçek klasör adını yazın (ör. `jdk-25.0.1+8-jre`).
-- Komut secret'ı dosya yolu olarak alır; secret değerini komut satırına yazmayın.
+`-Djavax.net...` argümanlarını tırnak içine alın. PowerShell tırnaksız noktalı argümanı bozabilir (kodda da bu nedenle tek parça string kullanılıyor). `@` ile başlayan `-secret` değerini tek tırnak içine alın. Tırnaksız `@` PowerShell'de splatting olarak yorumlanabilir. `<java-klasoru>` yerine kurulumdaki gerçek klasör adını yazın (ör. `jdk-25.0.1+8-jre`). Komut secret'ı dosya yolu olarak alır; secret değerini komut satırına yazmayın.
 
 Ctrl+C ile durdurun. Doğru çalıştığı görülürse agent'ı görev üzerinden tekrar başlatın.
 
@@ -724,14 +730,4 @@ commit sabit adresini kullanın (bkz. [10.1](#101-irm--iex-sözdizimi-hatası-ut
 
 ## 11. Güvenlik notları
 
-- Secret, zamanlanmış görevin komut satırına yazılmaz. Wrapper, agent'a `-secret @C:\jenkins-agent\secret.txt`
-  biçiminde dosya yolu verir.
-- `secret.txt` dosyasında kalıtım kapatılır; yalnızca `SYSTEM`, `Administrators` ve görev hesabı erişebilir.
-- `start-agent.ps1`, `agent.jar` ve Temurin klasörü de kısıtlanır. Görev hesabı yalnızca okuyup çalıştırabilir.
-  Standart kullanıcılar `SYSTEM` olarak çalışan dosyaları değiştiremez.
-- `-Secret` ile verilen değer PowerShell geçmişinde (PSReadLine geçmiş dosyası dahil) kalır. Komut satırına
-  yazmak yerine `Get-Content` ile dosyadan verin ya da etkileşimli soruya cevap verin.
-- Sertifika kontrolünü kapatmak, agent'ı ağdaki herhangi bir sahte Jenkins'e açar. Son çare olarak kullanın.
-- Java ve `agent.jar` HTTPS ile indirilir. İndirilen dosyaların imza kontrolü yapılmaz.
-- Görev hesabının parolası Görev Zamanlayıcı tarafından saklanır ve düz metin dosyaya yazılmaz. Yine de bu
-  hesabın yetkilerini en aza indirin.
+Secret, zamanlanmış görevin komut satırına yazılmaz. Wrapper, agent'a `-secret @C:\jenkins-agent\secret.txt` biçiminde dosya yolu verir. `secret.txt` dosyasında kalıtım kapatılır; yalnızca `SYSTEM`, `Administrators` ve görev hesabı erişebilir. `start-agent.ps1`, `agent.jar` ve Temurin klasörü de kısıtlanır. Görev hesabı yalnızca okuyup çalıştırabilir. Standart kullanıcılar `SYSTEM` olarak çalışan dosyaları değiştiremez. `-Secret` ile verilen değer PowerShell geçmişinde (PSReadLine geçmiş dosyası dahil) kalır. Komut satırına yazmak yerine `Get-Content` ile dosyadan verin ya da etkileşimli soruya cevap verin. Sertifika kontrolünü kapatmak, agent'ı ağdaki herhangi bir sahte Jenkins'e açar. Son çare olarak kullanın. Java ve `agent.jar` HTTPS ile indirilir. İndirilen dosyaların imza kontrolü yapılmaz. Görev hesabının parolası Görev Zamanlayıcı tarafından saklanır ve düz metin dosyaya yazılmaz. Yine de bu hesabın yetkilerini en aza indirin.
