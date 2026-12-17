@@ -10,6 +10,8 @@
       - start-agent.ps1 wrapper'i (ayni node icin ikinci java baslatmaz)
       - Jenkins sertifikasini Windows dogrulayamazsa: onayla sabitleme (truststore.p12) veya kontrolu kapatma
       - "JenkinsAgent-<AgentName>" zamanlanmis gorevi (acilista + dakikada bir)
+      - Girdiler alindigi anda dogrulanir. Gorev, agent, sertifika ve surec degisiklikleri ozet ve onaydan sonra
+        yapilir; klasor ve Java hazirligi onaydan once yapilabilir. Log: <kurulum>\install.log
 
     Windows PowerShell 5.1 ile calisir. Yonetici yetkisi gerekir.
 
@@ -69,14 +71,38 @@ if ($PSBoundParameters) {
 # Yardimci fonksiyonlar (testler bunlari dot-source ederek kullanir)
 # ---------------------------------------------------------------------------
 
-function Write-Step([int] $Number, [string] $Text) {
-    Write-Host ''
-    Write-Host ('[{0}/{1}] {2}' -f $Number, $TotalSteps, $Text) -ForegroundColor Cyan
+# install.log: kurulum klasoru belli olana kadar satirlar bellekte bekler. Buraya secret veya parola gelmez;
+# Start-Transcript kullanilmaz, Read-Host girdilerini de kaydedebilir.
+$InstallLog = @{ Path = $null; Pending = New-Object Collections.Generic.List[string] }
+$MaxInstallLogBytes = 10MB
+
+function Write-InstallLog([string] $Text) {
+    $line = '{0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), $Text
+    if (-not $InstallLog.Path) {
+        $InstallLog.Pending.Add($line)
+        return
+    }
+    Limit-LogFile $InstallLog.Path $MaxInstallLogBytes
+    try { [IO.File]::AppendAllText($InstallLog.Path, $line + "`r`n") } catch { }
 }
 
-function Write-Info([string] $Text) { Write-Host "  $Text" }
-function Write-Ok([string] $Text) { Write-Host "  $Text" -ForegroundColor Green }
-function Write-Warn([string] $Text) { Write-Host "  $Text" -ForegroundColor Yellow }
+function Open-InstallLog([string] $Path) {
+    $InstallLog.Path = $Path
+    $pending = @($InstallLog.Pending)
+    $InstallLog.Pending.Clear()
+    try { [IO.File]::AppendAllText($Path, (($pending | ForEach-Object { $_ + "`r`n" }) -join '')) } catch { }
+}
+
+function Write-Step([int] $Number, [string] $Text) {
+    $line = '[{0}/{1}] {2}' -f $Number, $TotalSteps, $Text
+    Write-Host ''
+    Write-Host $line -ForegroundColor Cyan
+    Write-InstallLog $line
+}
+
+function Write-Info([string] $Text) { Write-Host "  $Text"; Write-InstallLog "  $Text" }
+function Write-Ok([string] $Text) { Write-Host "  $Text" -ForegroundColor Green; Write-InstallLog "  $Text" }
+function Write-Warn([string] $Text) { Write-Host "  $Text" -ForegroundColor Yellow; Write-InstallLog "  $Text" }
 
 function Read-Value {
     param([string] $Prompt, [string] $Default, [switch] $Required)
@@ -545,26 +571,23 @@ function Get-WebSocketCheckResult([string] $Response) {
     return @{ Ok = $false; Code = $code; Message = "Beklenmeyen yanit kodu: $code." }
 }
 
-function Test-AgentWebSocket([string] $Url, [string] $Name, [string] $SecretPath, $Trust) {
-    # Agent baslamadan once yapilir: Jenkins bagli node'a ikinci baglantiyi reddeder. 101 gelirse
-    # baglanti hemen kapanir; Jenkins kanal kurulumunu tamamlayamaz, node online olmaz.
-    # Basarisizlik kurulumu durdurmaz, sadece uyarir. Secret ekrana/loga yazilmaz.
+function Test-AgentWebSocket([string] $Url, [string] $Name, [string] $SecretText, $Trust) {
+    # 101 gelirse baglanti hemen kapanir; Jenkins kanal kurulumunu tamamlayamaz, node online olmaz.
+    # Jenkins bagli node'a ikinci baglantiyi reddeder (403). Secret ekrana/loga yazilmaz.
     Initialize-TlsHelper
     $pin = ''
     if ($Trust.Mode -eq 'Pinned') { $pin = [JenkinsAgentTls]::GetSha256($Trust.Certificate) }
     try {
-        $secretText = [IO.File]::ReadAllText($SecretPath).Trim()
-        $response = [JenkinsAgentTls]::WebSocketHandshake($Url + 'wsagents/', $Name, $secretText, $RemotingCapability, $Trust.Mode, $pin)
-        $result = Get-WebSocketCheckResult $response
+        $response = [JenkinsAgentTls]::WebSocketHandshake($Url + 'wsagents/', $Name, $SecretText, $RemotingCapability, $Trust.Mode, $pin)
+        return (Get-WebSocketCheckResult $response)
     } catch {
-        $result = @{ Ok = $false; Message = "WebSocket on kontrolu yapilamadi: $($_.Exception.GetBaseException().Message)" }
+        return @{ Ok = $false; Code = 0; Message = "WebSocket on kontrolu yapilamadi: $($_.Exception.GetBaseException().Message)" }
     }
-    if ($result.Ok) {
-        Write-Ok $result.Message
-        return
-    }
-    Write-Warn "UYARI: $($result.Message)"
-    Write-Warn 'Kurulum devam ediyor. Agent baglanmazsa agent-java.log dosyasina bakin.'
+}
+
+function Test-IsNodeAgentRunning([string] $Name) {
+    return (@(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe'" |
+        Where-Object { Test-IsNodeAgentCommandLine $_.CommandLine $Name }).Count -gt 0)
 }
 
 function Install-Temurin([int] $Version, [string] $JavaRoot, $Identity) {
@@ -666,6 +689,79 @@ function Get-JavaExe([string] $JavaRoot, $Identity) {
             $path = $null
         }
     }
+}
+
+$LogonHelperSource = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class JenkinsAgentLogon {
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool LogonUser(string user, string domain, IntPtr password, int logonType, int provider, out IntPtr token);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    // Gorevin kullandigi oturum turu (batch = 4). 0 basari, aksi halde Win32 hata kodu.
+    public static int Check(string user, string domain, IntPtr password) {
+        IntPtr token;
+        if (!LogonUser(user, domain, password, 4, 0, out token)) return Marshal.GetLastWin32Error();
+        CloseHandle(token);
+        return 0;
+    }
+}
+'@
+
+# Hesap parolasi, node adi ve secret icin deneme siniri.
+$MaxInputAttempts = 3
+
+function Resolve-AccountName([string] $Account) {
+    # ".\ad" yerel hesaptir; on eksiz ad icin Windows once yerel hesaplara, sonra domain'e bakar ve sonuc DOMAIN\ad olur.
+    $name = "$Account".Trim()
+    if ($name -match '^\.\\') { return $env:COMPUTERNAME + $name.Substring(1) }
+    if ($name -match '[\\@]') { return $name }
+    try {
+        $sid = (New-Object Security.Principal.NTAccount($name)).Translate([Security.Principal.SecurityIdentifier])
+        return $sid.Translate([Security.Principal.NTAccount]).Value
+    } catch {
+        throw "Hesap bulunamadi: '$name'. DOMAIN\kullanici ya da yerel hesap icin .\kullanici olarak yazin."
+    }
+}
+
+function Get-LogonError([pscredential] $Credential) {
+    # UPN (kullanici@domain) domain'siz verilir. Parola sadece LogonUser'a gider, yazilmaz.
+    $user = $Credential.UserName
+    $domain = $null
+    if ($user -match '^([^\\]+)\\(.+)$') { $domain = $Matches[1]; $user = $Matches[2] }
+    if (-not ('JenkinsAgentLogon' -as [type])) { Add-Type -TypeDefinition $LogonHelperSource }
+    if ([JenkinsAgentLogon].GetMethod('Check').GetParameters()[2].ParameterType -ne [IntPtr]) {
+        throw 'Bu PowerShell oturumunda scriptin eski bir surumu yuklu. Yeni bir PowerShell penceresinde tekrar calistirin.'
+    }
+    # Parola duz metin string'e cevrilmez; yonetilmeyen bellek is bitince sifirlanir.
+    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($Credential.Password)
+    try { return [JenkinsAgentLogon]::Check($user, $domain, $ptr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr) }
+}
+
+function Get-BatchRightHint {
+    return "Hesabin 'Log on as a batch job' (Toplu is olarak oturum ac) hakki yok. Yerel guvenlik ilkesinde (secpol.msc) ya da Grup Ilkesi'nde bu hakki verin."
+}
+
+function Test-AccountCredential([pscredential] $Credential) {
+    # Yanlis parola $false doner; parola dogru ama oturum acilamiyorsa (kilitli, devre disi vb.) hata verir.
+    $code = Get-LogonError $Credential
+    if ($code -eq 0) {
+        Write-Ok 'Hesap parolasi dogrulandi.'
+        return $true
+    }
+    if ($code -eq 1385) {
+        Write-Warn "Parola dogru. $(Get-BatchRightHint) Gorev Zamanlayici kayitta bu hakki vermeyi dener; ilke engelliyorsa gorev calismaz."
+        return $true
+    }
+    if ($code -eq 1326) {
+        Write-Warn "Kullanici adi veya parola yanlis: $($Credential.UserName)"
+        return $false
+    }
+    throw "Hesapla oturum acilamadi ($($Credential.UserName)): $((New-Object ComponentModel.Win32Exception($code)).Message)"
 }
 
 function Get-AccountIdentity([string] $Account) {
@@ -938,7 +1034,7 @@ function Remove-AgentTask([string] $TaskName) {
     if (-not $task) { return }
     Write-Info "Mevcut gorev kaldiriliyor: $TaskName"
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
 }
 
 function Test-IsJenkinsTask($Task) {
@@ -950,10 +1046,42 @@ function Get-TaskCommandText($Task) {
     return (Hide-Secret ((@($Task.Actions) | ForEach-Object { ("$($_.Execute) $($_.Arguments)").Trim() }) -join ' ; '))
 }
 
+function Test-IsOwnTask($Task, [string] $TaskName) {
+    return (($Task.TaskPath -eq '\') -and ($Task.TaskName -eq $TaskName))
+}
+
+function Restore-ReplacedTask($Tasks) {
+    # Yeni gorev kaydedilemedi: devre disi birakilan eski gorevler geri acilir ve baslatilir.
+    foreach ($task in @($Tasks)) {
+        if ("$($task.State)" -eq 'Disabled') { continue }
+        Write-Warn "Eski gorev geri aciliyor: $($task.TaskPath)$($task.TaskName)"
+        try {
+            Enable-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -ErrorAction Stop | Out-Null
+            Start-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -ErrorAction Stop
+        } catch {
+            Write-Warn "Eski gorev geri acilamadi, Gorev Zamanlayici'dan elle etkinlestirin: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Remove-ReplacedTask($Tasks, [string] $TaskName) {
+    # Yeni gorev kaydedildikten sonra cagrilir. Kendi gorevi Register -Force ile yerinde degisti.
+    foreach ($task in @($Tasks)) {
+        if (Test-IsOwnTask $task $TaskName) { continue }
+        Write-Info "Eski gorev kaldiriliyor: $($task.TaskPath)$($task.TaskName)"
+        try {
+            Unregister-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -Confirm:$false -ErrorAction Stop
+        } catch {
+            Write-Warn "Eski gorev kaldirilamadi, devre disi kaldi: $($_.Exception.Message)"
+        }
+    }
+}
+
 function Resolve-ExistingAgentTask([string] $TaskName, [string] $Name) {
-    # Kendi gorevi ve komutundan bu node'a ait oldugu anlasilan gorevler silinebilir; diger Jenkins
-    # gorevleri sadece etkilesimli modda tek tek sorulur, etkilesimsiz modda hic silinmez.
+    # Kendi gorevi ve komutundan bu node'a ait oldugu anlasilan gorevler degistirilebilir; diger Jenkins
+    # gorevleri sadece etkilesimli modda tek tek sorulur, etkilesimsiz modda hic dokunulmaz.
     # Bu scriptin baska node'lar icin kurdugu JenkinsAgent-* gorevleri listelenmez.
+    # Sadece karar verir, hicbir seyi degistirmez; degistirilecek gorevleri doner.
     $replaceOwn = [bool] $Force
     $Force = $false
     $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
@@ -961,8 +1089,9 @@ function Resolve-ExistingAgentTask([string] $TaskName, [string] $Name) {
         $isOtherNode = ($_.TaskPath -eq '\') -and ($_.TaskName -like 'JenkinsAgent-*') -and -not $isOwn
         $isOwn -or ((-not $isOtherNode) -and (Test-IsJenkinsTask $_))
     })
+    $replaced = @()
     foreach ($task in $tasks) {
-        $isOwn = ($task.TaskPath -eq '\') -and ($task.TaskName -eq $TaskName)
+        $isOwn = Test-IsOwnTask $task $TaskName
         $command = (@($task.Actions) | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' '
         $isNodeTask = Test-IsNodeAgentCommandLine $command $Name
         Write-Info ("Mevcut gorev: {0}{1}  Durum: {2}" -f $task.TaskPath, $task.TaskName, $task.State)
@@ -979,9 +1108,26 @@ function Resolve-ExistingAgentTask([string] $TaskName, [string] $Name) {
             Write-Warn "Gorev birakildi: $($task.TaskPath)$($task.TaskName). Ayni node icin agent baslatiyorsa Jenkins baglantilardan birini reddeder."
             continue
         }
-        Write-Info "Gorev kaldiriliyor: $($task.TaskPath)$($task.TaskName)"
-        Stop-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -Confirm:$false
+        $replaced += $task
+    }
+    return $replaced
+}
+
+function Disable-ReplacedTask($Tasks) {
+    # Eski gorev silinmez, devre disi kalir: yeni gorev kaydedilemezse geri acilir. Once devre disi,
+    # sonra durdurma: dakikalik tetikleyici durdurulan agent'i yeniden baslatmasin.
+    $done = @()
+    $completed = $false
+    try {
+        foreach ($task in @($Tasks)) {
+            Write-Info "Gorev durduruluyor; yeni gorev kaydedilince kaldirilacak: $($task.TaskPath)$($task.TaskName)"
+            Disable-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -ErrorAction Stop | Out-Null
+            $done += $task
+            Stop-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -ErrorAction SilentlyContinue
+        }
+        $completed = $true
+    } finally {
+        if (-not $completed) { Restore-ReplacedTask $done }
     }
 }
 
@@ -996,44 +1142,124 @@ function Register-AgentTask {
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
         -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    $common = @{ TaskName = $TaskName; Action = $action; Trigger = $triggers; Settings = $settings; Description = 'Jenkins inbound agent' }
-    if (Test-IsSystemAccount $Account) {
-        $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-        Register-ScheduledTask @common -Principal $principal | Out-Null
-    } else {
-        $password = $Credential.GetNetworkCredential().Password
-        Register-ScheduledTask @common -User $Credential.UserName -Password $password -RunLevel Highest | Out-Null
+    # -Force ayni adli eski gorevi yerinde degistirir; kayit basarisizsa eski gorev oldugu gibi kalir.
+    # -ErrorAction Stop sart: ScheduledTasks modulu cagiranin $ErrorActionPreference degerini gormez.
+    $common = @{ TaskName = $TaskName; Action = $action; Trigger = $triggers; Settings = $settings; Description = 'Jenkins inbound agent'; Force = $true; ErrorAction = 'Stop' }
+    try {
+        if (Test-IsSystemAccount $Account) {
+            $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            Register-ScheduledTask @common -Principal $principal | Out-Null
+        } else {
+            $password = $Credential.GetNetworkCredential().Password
+            Register-ScheduledTask @common -User $Credential.UserName -Password $password -RunLevel Highest | Out-Null
+        }
+    } catch {
+        throw "Zamanlanmis gorev kaydedilemedi: $($_.Exception.Message) $(Get-TaskErrorHint ("$($_.FullyQualifiedErrorId) $($_.Exception.Message)"))"
     }
+}
+
+function Get-TaskErrorHint([string] $Text) {
+    if ($Text -match '0x8007052e') { return 'Gorev hesabinin kullanici adi veya parolasi yanlis; scripti dogru parolayla tekrar calistirin.' }
+    if ($Text -match '0x80070569') { return (Get-BatchRightHint) }
+    return 'Gorev hesabini ve Gorev Zamanlayici hizmetini kontrol edip scripti tekrar calistirin.'
 }
 
 # ---------------------------------------------------------------------------
 # Kurulum adimlari
 # ---------------------------------------------------------------------------
 
-function Read-AgentName {
+function Read-AgentName([string] $Default = $env:COMPUTERNAME) {
     $name = $AgentName
-    if (-not $name) { $name = Read-Value 'Agent (node) adi' $env:COMPUTERNAME -Required }
-    if (-not (Test-AgentName $name)) { throw "Gecersiz agent adi: '$name' (harf, rakam, nokta, tire, alt cizgi)." }
-    return $name
+    for ($attempt = 1; ; $attempt++) {
+        if (-not $name) { $name = Read-Value 'Agent (node) adi' $Default -Required }
+        if (Test-AgentName $name) { return $name }
+        $message = "Gecersiz agent adi: '$name' (harf, rakam, nokta, tire, alt cizgi)."
+        if ($NonInteractive -or $attempt -ge $MaxInputAttempts) { throw $message }
+        Write-Warn $message
+        $name = $null
+    }
 }
 
 function Read-RunAsCredential {
-    if ($RunAsCredential) { return $RunAsCredential }
-    $account = $RunAs
-    if (-not $account) { $account = Read-Value 'Gorevin calisacagi hesap (SYSTEM veya DOMAIN\kullanici)' 'SYSTEM' }
-    if (Test-IsSystemAccount $account) { return $null }
-    if ($NonInteractive) { throw "-RunAs $account icin -RunAsCredential verilmeli." }
-    return (Get-Credential -UserName $account -Message 'Zamanlanmis gorev hesabinin parolasi')
+    # Parola gorev silinmeden ve agent durdurulmadan once, burada dogrulanir.
+    $credential = $RunAsCredential
+    if ($credential) {
+        if (Test-IsSystemAccount $credential.UserName) { return $credential }
+        $account = $credential.UserName
+    } else {
+        $account = $RunAs
+        if (-not $account) { $account = Read-Value 'Gorevin calisacagi hesap (SYSTEM, DOMAIN\kullanici veya .\kullanici)' 'SYSTEM' }
+        if (Test-IsSystemAccount $account) { return $null }
+        if ($NonInteractive) { throw "-RunAs $account icin -RunAsCredential verilmeli." }
+    }
+    for ($attempt = 1; ; $attempt++) {
+        $account = Resolve-AccountName $account
+        $kind = 'domain hesabi'
+        if ($account -like "$env:COMPUTERNAME\*") { $kind = 'yerel hesap' }
+        Write-Info "Hesap: $account ($kind)"
+        if (-not $credential) {
+            $credential = Get-Credential -UserName $account -Message 'Zamanlanmis gorev hesabinin parolasi'
+            if (-not $credential) { throw 'Parola girilmedi, kurulum iptal edildi.' }
+            # Pencerede ad degistirilmis olabilir.
+            $account = Resolve-AccountName $credential.UserName
+        }
+        $credential = New-Object pscredential($account, $credential.Password)
+        if (Test-AccountCredential $credential) { return $credential }
+        if ($NonInteractive -or $attempt -ge $MaxInputAttempts) {
+            throw "Gorev hesabi dogrulanamadi ($account): kullanici adi veya parola yanlis. Hicbir gorev ya da agent degistirilmedi."
+        }
+        $credential = $null
+    }
 }
 
-function Read-SecretValue([string] $SecretPath) {
-    if ($Secret) { return $Secret }
-    if ((Test-Path -LiteralPath $SecretPath) -and (Confirm-Choice 'Mevcut secret dosyasi kullanilsin mi?' $true)) { return $null }
+function Read-SecretValue([string] $SecretPath, [switch] $AskNew) {
+    # -AskNew: Jenkins secret'i reddetti; parametre ve mevcut dosya yerine yenisi sorulur.
+    if ($Secret -and -not $AskNew) { return $Secret }
+    if ((-not $AskNew) -and (Test-Path -LiteralPath $SecretPath) -and (Confirm-Choice 'Mevcut secret dosyasi kullanilsin mi?' $true)) { return $null }
     if ($NonInteractive) { throw '-Secret verilmedi ve mevcut secret dosyasi yok.' }
     Write-Info 'Secret, Jenkins > Nodes > <agent> sayfasindaki komutta yer alir.'
     while ($true) {
         $plain = ConvertTo-PlainText (Read-Host '  Secret' -AsSecureString)
         if (-not [string]::IsNullOrWhiteSpace($plain)) { return $plain }
+    }
+}
+
+function Read-CheckedNodeSecret([string] $Url, [string] $Name, [string] $SecretPath, $Trust) {
+    # Secret alininca WebSocket on kontrolu yapilir. 401/403'te ad ve secret tekrar sorulur; proxy
+    # kaynakli hatalar kurulumu durdurmaz. Donus: @{ Name; Secret } (Secret $null: mevcut dosya).
+    $askNew = $false
+    for ($attempt = 1; ; $attempt++) {
+        $secretValue = Read-SecretValue $SecretPath -AskNew:$askNew
+        $secretText = $secretValue
+        if (-not $secretText) { $secretText = [IO.File]::ReadAllText($SecretPath).Trim() }
+        $result = Test-AgentWebSocket -Url $Url -Name $Name -SecretText $secretText -Trust $Trust
+        $value = @{ Name = $Name; Secret = $secretValue }
+        if ($result.Ok) {
+            Write-Ok $result.Message
+            return $value
+        }
+        if ($result.Code -notin 401, 403) {
+            Write-Warn "UYARI: $($result.Message)"
+            if (-not (Confirm-Choice 'Yine de devam edilsin mi?' $true)) { throw 'Kurulum iptal edildi. Hicbir gorev ya da agent degistirilmedi.' }
+            return $value
+        }
+        # Calisan agent node'a bagliyken Jenkins ikinci baglantiyi da 403 ile reddeder; secret dogru olabilir.
+        if (Test-IsNodeAgentRunning $Name) {
+            Write-Warn "Jenkins baglantiyi reddetti ($($result.Code)). Bu node icin calisan bir agent var; node zaten bagli oldugu icin secret simdi dogrulanamiyor. Kurulum devam ediyor."
+            return $value
+        }
+        $reason = "secret ya da node adi yanlis, ya da bu node baska bir makineden zaten bagli ($($result.Code))"
+        Write-Warn "Jenkins baglantiyi reddetti: $reason."
+        if ($NonInteractive -or $attempt -ge $MaxInputAttempts) {
+            throw "Jenkins baglantiyi reddetti: $reason. Jenkins > Nodes sayfasindaki ad ve secret'i ve node'un baglantisini kontrol edin. Hicbir gorev ya da agent degistirilmedi."
+        }
+        if (-not (Confirm-Choice 'Node adi ve secret yeniden girilsin mi? (Hayir: yine de devam et)' $true)) {
+            Write-Warn 'Secret dogrulanamadan devam ediliyor.'
+            return $value
+        }
+        $AgentName = $null
+        $Name = Read-AgentName $Name
+        $askNew = $true
     }
 }
 
@@ -1045,10 +1271,9 @@ function Initialize-Directory([string] $Path, $Identity) {
     Set-RestrictedAcl -Path $Path -Identity $Identity -Rights 'Modify'
 }
 
-function Save-AgentJar([string] $Url, [string] $Path, $Identity, $Trust) {
-    $update = (-not (Test-Path -LiteralPath $Path)) -or (Confirm-Choice 'agent.jar zaten var, guncellensin mi?' $true)
+function Save-AgentJar([string] $Url, [string] $Path, $Identity, $Trust, [bool] $Update) {
     New-LockedFile -Path $Path -Identity $Identity -Rights 'ReadAndExecute'
-    if (-not $update) {
+    if (-not $Update) {
         Write-Info 'Mevcut agent.jar kullaniliyor.'
         return
     }
@@ -1072,19 +1297,61 @@ function Save-AgentJar([string] $Url, [string] $Path, $Identity, $Trust) {
 
 function Show-TaskStatus([string] $TaskName, [string] $Name) {
     Start-Sleep -Seconds 5
-    $info = Get-ScheduledTask -TaskName $TaskName | Get-ScheduledTaskInfo
-    $state = (Get-ScheduledTask -TaskName $TaskName).State
-    Write-Info ("Gorev: {0}  Durum: {1}  Son sonuc: 0x{2:X}" -f $TaskName, $state, $info.LastTaskResult)
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    $info = $task | Get-ScheduledTaskInfo -ErrorAction Stop
+    Write-Info ("Gorev: {0}  Durum: {1}  Son sonuc: 0x{2:X}" -f $TaskName, $task.State, $info.LastTaskResult)
     $count = @(Get-AgentProcess $Name).Count
     if ($count -eq 1) { Write-Ok 'Agent java sureci calisiyor.' } else { Write-Warn "Calisan agent java sureci sayisi: $count" }
 }
 
+function Read-JenkinsUrl {
+    # Adres alininca erisim ve sertifika kontrol edilir; hata varsa tekrar sorulur.
+    $url = $JenkinsUrl
+    for ($attempt = 1; ; $attempt++) {
+        if (-not $url) { $url = Read-Value 'Jenkins URL (ornek: https://jenkins.example.com/)' '' -Required }
+        try {
+            $url = Get-NormalizedJenkinsUrl $url
+            return @{ Url = $url; Tls = (Get-JenkinsTls $url) }
+        } catch {
+            if ($NonInteractive -or $attempt -ge $MaxInputAttempts) { throw }
+            Write-Warn $_.Exception.Message
+            $url = $null
+        }
+    }
+}
+
+function Confirm-InstallPlan {
+    param($Plan)
+    # Gorev, agent, sertifika ve surec degisikliklerinden once tek onay (klasor ve Java hazirligi daha once
+    # yapilmis olabilir). -NonInteractive ve -Force sormadan devam eder.
+    Write-Info "Jenkins      : $($Plan.Url)"
+    Write-Info "Agent        : $($Plan.Name)"
+    Write-Info "Klasorler    : $($Plan.InstallPath) (workDir: $($Plan.WorkPath))"
+    Write-Info "Hesap        : $($Plan.Account)"
+    Write-Info "Java         : $($Plan.JavaExe)"
+    $trustText = 'Windows sertifika deposu'
+    if ($Plan.TrustMode -eq 'Pinned') { $trustText = "sabitlenmis sertifika ($TrustStoreFile yazilir)" }
+    if ($Plan.TrustMode -eq 'Insecure') { $trustText = 'KONTROL KAPALI (guvensiz)' }
+    Write-Info "Sertifika    : $trustText"
+    $jarText = 'mevcut dosya kullanilacak'
+    if ($Plan.UpdateJar) { $jarText = 'indirilecek' }
+    Write-Info "agent.jar    : $jarText"
+    $secretText = 'mevcut dosya kullanilacak'
+    if ($Plan.NewSecret) { $secretText = 'yeni secret yazilacak' }
+    Write-Info "Secret       : $secretText"
+    $own = @($Plan.ReplacedTasks | Where-Object { Test-IsOwnTask $_ $Plan.TaskName })
+    if ($own.Count -gt 0) { Write-Info "Gorev        : $($Plan.TaskName) yerinde degistirilecek" } else { Write-Info "Gorev        : $($Plan.TaskName) eklenecek" }
+    foreach ($task in @($Plan.ReplacedTasks | Where-Object { -not (Test-IsOwnTask $_ $Plan.TaskName) })) {
+        Write-Info "Kaldirilacak : $($task.TaskPath)$($task.TaskName)"
+    }
+    Write-Info "Bu node icin calisan agent java sureci varsa durdurulacak."
+    if (-not (Confirm-Choice 'Bu degisiklikler yapilsin mi?' $true)) { throw 'Kurulum iptal edildi. Hicbir gorev ya da agent degistirilmedi.' }
+}
+
 function Invoke-Install {
     Write-Step 1 'Jenkins adresi'
-    $url = $JenkinsUrl
-    if (-not $url) { $url = Read-Value 'Jenkins URL (ornek: https://jenkins.example.com/)' '' -Required }
-    $url = Get-NormalizedJenkinsUrl $url
-    $tls = Get-JenkinsTls $url
+    $target = Read-JenkinsUrl
+    $url = $target.Url
 
     Write-Step 2 'Agent adi'
     $name = Read-AgentName
@@ -1098,53 +1365,74 @@ function Invoke-Install {
     Assert-LocalPath $workPath
     # Sertifika karari burada: mevcut truststore'u gormek icin kurulum klasoru gerekli.
     $trustStorePath = Join-Path $installPath $TrustStoreFile
-    $trust = Resolve-TrustMode -Probe $tls -TrustStorePath $trustStorePath
+    $trust = Resolve-TrustMode -Probe $target.Tls -TrustStorePath $trustStorePath
 
     Write-Step 4 'Gorev hesabi'
     $credential = Read-RunAsCredential
     $account = 'SYSTEM'
     if ($credential) { $account = $credential.UserName }
     $identity = Get-AccountIdentity $account
+    # Klasorler ve Java onaydan once hazirlanir; tekrar calistirmada mevcut olanlar kullanilir.
     Initialize-Directory -Path $installPath -Identity $identity
     Initialize-Directory -Path $workPath -Identity $identity
+    Open-InstallLog (Join-Path $installPath 'install.log')
     Write-Ok "Hesap: $account"
 
     Write-Step 5 'Java'
     $javaExe = Get-JavaExe -JavaRoot (Join-Path $installPath 'java') -Identity $identity
 
-    # Calisan agent agent.jar'i kilitler; eski gorev ve java jar guncellenmeden once durdurulur.
-    # Eski ayarlarla calisan java kalirsa wrapper yenisini de baslatmaz.
-    $taskName = Get-TaskName $name
-    Resolve-ExistingAgentTask -TaskName $taskName -Name $name
-    Stop-ExistingAgentProcess -Name $name -AgentJar (Join-Path $installPath 'agent.jar')
-
-    Write-Step 6 'agent.jar'
-    Set-TrustStore -Trust $trust -JavaExe $javaExe -Path $trustStorePath -Identity $identity
-    Save-AgentJar -Url (Get-AgentJarUrl $url) -Path (Join-Path $installPath 'agent.jar') -Identity $identity -Trust $trust
-
-    Write-Step 7 'Secret'
+    Write-Step 6 'Secret ve Jenkins baglanti kontrolu'
+    # Eski agent henuz calisiyor; 403 yorumlanirken bu dikkate alinir (Read-CheckedNodeSecret).
     $secretPath = Join-Path $installPath 'secret.txt'
-    $secretValue = Read-SecretValue $secretPath
-    if ($secretValue) {
-        Write-SecretFile -Path $secretPath -Value $secretValue -Identity $identity
-    } else {
-        # Hesap degismis olabilir, mevcut dosyanin yetkileri de guncellenir.
-        Set-RestrictedAcl -Path $secretPath -Identity $identity -Rights 'Read'
-    }
-    Write-Ok "Secret dosyasi: $secretPath"
+    $node = Read-CheckedNodeSecret -Url $url -Name $name -SecretPath $secretPath -Trust $trust
+    $name = $node.Name
 
-    Write-Step 8 'Zamanlanmis gorev'
-    Test-AgentWebSocket -Url $url -Name $name -SecretPath $secretPath -Trust $trust
-    $wrapperPath = Join-Path $installPath 'start-agent.ps1'
-    $wrapper = New-WrapperScript -AgentName $name -JenkinsUrl $url -JavaExe $javaExe -InstallDir $installPath -WorkDir $workPath -TrustMode $trust.Mode
-    New-LockedFile -Path $wrapperPath -Identity $identity -Rights 'ReadAndExecute'
-    [IO.File]::WriteAllText($wrapperPath, $wrapper, (New-Object Text.UTF8Encoding($true)))
-    Register-AgentTask -TaskName $taskName -WrapperPath $wrapperPath -InstallDir $installPath -Account $account -Credential $credential
-    Start-ScheduledTask -TaskName $taskName
+    Write-Step 7 'Ozet'
+    $taskName = Get-TaskName $name
+    $agentJar = Join-Path $installPath 'agent.jar'
+    $replacedTasks = @(Resolve-ExistingAgentTask -TaskName $taskName -Name $name)
+    $updateJar = (-not (Test-Path -LiteralPath $agentJar)) -or (Confirm-Choice 'agent.jar zaten var, guncellensin mi?' $true)
+    Confirm-InstallPlan @{ Url = $url; Name = $name; InstallPath = $installPath; WorkPath = $workPath; Account = $account; JavaExe = $javaExe
+        TrustMode = $trust.Mode; UpdateJar = $updateJar; NewSecret = [bool] $node.Secret; TaskName = $taskName; ReplacedTasks = $replacedTasks }
+
+    Write-Step 8 'Kurulum'
+    # Calisan agent agent.jar'i kilitler; eski gorev ve java jar guncellenmeden once durdurulur. Eski
+    # ayarlarla calisan java kalirsa wrapper yenisini de baslatmaz. Eski gorev silinmez, devre disi kalir:
+    # yeni gorev kaydedilemezse geri acilip baslatilir.
+    Disable-ReplacedTask $replacedTasks
+    # catch yerine finally: Ctrl+C'de de eski gorevler geri acilir.
+    $registered = $false
+    try {
+        Stop-ExistingAgentProcess -Name $name -AgentJar $agentJar
+        Set-TrustStore -Trust $trust -JavaExe $javaExe -Path $trustStorePath -Identity $identity
+        Save-AgentJar -Url (Get-AgentJarUrl $url) -Path $agentJar -Identity $identity -Trust $trust -Update $updateJar
+        if ($node.Secret) {
+            Write-SecretFile -Path $secretPath -Value $node.Secret -Identity $identity
+        } else {
+            # Hesap degismis olabilir, mevcut dosyanin yetkileri de guncellenir.
+            Set-RestrictedAcl -Path $secretPath -Identity $identity -Rights 'Read'
+        }
+        Write-Ok "Secret dosyasi: $secretPath"
+        $wrapperPath = Join-Path $installPath 'start-agent.ps1'
+        $wrapper = New-WrapperScript -AgentName $name -JenkinsUrl $url -JavaExe $javaExe -InstallDir $installPath -WorkDir $workPath -TrustMode $trust.Mode
+        New-LockedFile -Path $wrapperPath -Identity $identity -Rights 'ReadAndExecute'
+        [IO.File]::WriteAllText($wrapperPath, $wrapper, (New-Object Text.UTF8Encoding($true)))
+        Register-AgentTask -TaskName $taskName -WrapperPath $wrapperPath -InstallDir $installPath -Account $account -Credential $credential
+        $registered = $true
+    } finally {
+        if (-not $registered) { Restore-ReplacedTask $replacedTasks }
+    }
+    Remove-ReplacedTask $replacedTasks $taskName
+    try {
+        Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
+    } catch {
+        throw "Gorev kaydedildi ama baslatilamadi: $($_.Exception.Message) Gorev Zamanlayici'da '$taskName' gorevini ve agent.log dosyasini kontrol edin."
+    }
     Show-TaskStatus -TaskName $taskName -Name $name
 
     Write-Host ''
     Write-Ok 'Kurulum tamamlandi.'
+    Write-Info "Kurulum logu : $(Join-Path $installPath 'install.log')"
     Write-Info "Wrapper logu : $(Join-Path $installPath 'agent.log')"
     Write-Info "Java ciktisi : $(Join-Path $installPath 'agent-java.log')"
     Write-Info "Remoting logu: $(Join-Path $workPath 'remoting\logs')"
@@ -1199,6 +1487,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     } catch {
         Write-Host ''
         Write-Host ("HATA: {0}" -f $_.Exception.Message) -ForegroundColor Red
+        Write-InstallLog ("HATA: {0}" -f $_.Exception.Message)
         # iex altinda exit kullanicinin penceresini kapatir.
         if ($PSCommandPath) { exit 1 }
     }

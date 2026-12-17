@@ -98,11 +98,13 @@ sorularda boş Enter varsayılanı kabul eder.
 | 1/8 Jenkins adresi | `Jenkins URL` | Yok, zorunlu. `http://` ya da `https://` ile başlamalı; sonuna `/` eklenir. `https` ise sertifika bu adımda kontrol edilir, karar 3. adımda verilir. |
 | 2/8 Agent adı | `Agent (node) adi` | Bilgisayar adı. Yalnızca harf, rakam, `.`, `-`, `_` kullanılır; ilk karakter harf ya da rakam olmalı. |
 | 3/8 Klasörler | `Kurulum klasoru`, `Calisma klasoru (workDir)` | `C:\jenkins-agent` ve `C:\jenkins` varsayılandır. Sadece sorulur. Sertifika güvenilmiyorsa sertifika menüsü bu adımda açılır. |
-| 4/8 Görev hesabı | `Gorevin calisacagi hesap` | `SYSTEM`. Başka bir hesap yazılırsa parola için bir kimlik bilgisi penceresi açılır. Klasörler yoksa bu adımda oluşturulur. |
+| 4/8 Görev hesabı | `Gorevin calisacagi hesap` | `SYSTEM`. Başka bir hesap yazılırsa parola için bir kimlik bilgisi penceresi açılır ve parola hemen doğrulanır. Yanlışsa en fazla 3 kez sorulur. Önek yoksa (`svc.jenkins`) Windows önce yerel hesaplara, sonra domain'e bakar; bulunan ad `DOMAIN\ad` olarak gösterilir. Yerel hesap için `.\ad` yazılabilir. Klasörler yoksa bu adımda oluşturulur. |
 | 5/8 Java | Java seçimi (aşağıda) | Varsayılan `1`: Temurin 25 indir. |
-| 6/8 agent.jar | `agent.jar zaten var, guncellensin mi?` (dosya varsa) | Varsayılan Evet. Sabitleme seçildiyse `truststore.p12` bu adımda yazılır. |
-| 7/8 Secret | `Secret` (ekranda gösterilmez) | Mevcut `secret.txt` varsa `Mevcut secret dosyasi kullanilsin mi?` sorulur, varsayılan Evet. |
-| 8/8 Zamanlanmış görev | Soru yok | Görev oluşturulup başlatılır, durumu 5 saniye sonra gösterilir. |
+| 6/8 Secret ve Jenkins bağlantı kontrolü | `Secret` (ekranda gösterilmez) | Mevcut `secret.txt` varsa `Mevcut secret dosyasi kullanilsin mi?` sorulur, varsayılan Evet. Secret alınınca WebSocket ön kontrolü yapılır ([7.1.2](#712-websocket-ön-kontrolü)). |
+| 7/8 Özet | Mevcut görevler, `agent.jar zaten var, guncellensin mi?`, `Bu degisiklikler yapilsin mi?` | Yapılacaklar listelenir: görev eklenecek mi yoksa yerinde mi değişecek, `agent.jar`, secret, sertifika modu, hesap. Tek onay alınır; `-NonInteractive` ya da `-Force` ile sorulmaz. Görevlere, agent sürecine ya da sertifika dosyasına bu onaydan sonra dokunulur. Klasörler ile `install.log` 4. adımda, Java (indirme seçildiyse) 5. adımda, yani onaydan önce hazırlanır. Hayır denirse göreve ve agent'a dokunulmaz. |
+| 8/8 Kurulum | Soru yok (yabancı bir java süreci varsa durdurma onayı) | Eski görev devre dışı bırakılır, agent durdurulur, `truststore.p12`, `agent.jar`, secret ve wrapper yazılır, görev kaydedilip başlatılır. Durum 5 saniye sonra gösterilir. |
+
+Adres, ad ve parola girildiği anda kontrol edilir. Biri hatalıysa aynı soru tekrarlanır. Her soru için en fazla 3 deneme vardır, `-NonInteractive` ile ilk hatada kurulum durur. Ekranda görünen her satır, kurulum klasöründeki `install.log` dosyasına da yazılır. Secret ve parola bu dosyaya girmez. Dosya 10 MB'ı geçince bir yedek (`install.log.1`) tutulur.
 
 5. adımdaki Java seçimi:
 
@@ -120,11 +122,12 @@ kabul edilmez.
 Kurulum sonunda şuna benzer bir özet çıkar:
 
 ```text
-[8/8] Zamanlanmis gorev
+[8/8] Kurulum
   Gorev: JenkinsAgent-build-01  Durum: Running  Son sonuc: 0x41301
   Agent java sureci calisiyor.
 
 Kurulum tamamlandi.
+  Kurulum logu : C:\jenkins-agent\install.log
   Wrapper logu : C:\jenkins-agent\agent.log
   Java ciktisi : C:\jenkins-agent\agent-java.log
   Remoting logu: C:\jenkins\remoting\logs
@@ -223,7 +226,7 @@ $cred = Get-Credential -UserName 'CORP\svc-jenkins' -Message 'Zamanlanmis gorev 
 
 Notlar:
 
-`-RunAsCredential` verilirse hesap adı oradan alınır, `-RunAs` değeri yok sayılır. `-RunAs` verilip `-RunAsCredential` verilmezse ve `-NonInteractive` kullanılmıyorsa parola penceresi açılır. `-NonInteractive` ile bu durumda kurulum hata verir. Hesabın "Log on as a batch job" hakkı olmalıdır (Yerel İlke / Group Policy). Hesap, kurulum klasörüne ve çalışma klasörüne okuma/yazma erişimine sahip olmalıdır. Bunun neden önemli olduğu için [7.3](#73-hesap-değiştirme) bölümüne bakın. Otomasyon için scripti yönetici olarak açılmış bir oturumda çalıştırın. Yönetici olmayan bir oturumda script yeni pencere açar ve `-RunAsCredential` taşınmadığı için parola yeniden sorulur.
+`-RunAsCredential` verilirse hesap adı oradan alınır, `-RunAs` değeri yok sayılır. `-RunAs` verilip `-RunAsCredential` verilmezse ve `-NonInteractive` kullanılmıyorsa parola penceresi açılır. `-NonInteractive` ile bu durumda kurulum hata verir. Parola 4. adımda, hiçbir göreve ve sürece dokunulmadan doğrulanır; yanlışsa etkileşimsiz modda kurulum orada durur. Hesabın "Log on as a batch job" hakkı olmalıdır (Yerel İlke / Group Policy). Hak yoksa script parolanın doğru olduğunu söyleyip uyarır; Görev Zamanlayıcı kayıtta bu hakkı vermeyi dener. Hesap, kurulum klasörüne ve çalışma klasörüne okuma/yazma erişimine sahip olmalıdır. Bunun neden önemli olduğu için [7.3](#73-hesap-değiştirme) bölümüne bakın. Otomasyon için scripti yönetici olarak açılmış bir oturumda çalıştırın. Yönetici olmayan bir oturumda script yeni pencere açar ve `-RunAsCredential` taşınmadığı için parola yeniden sorulur.
 
 ### 5.5 Sabitlenmiş sertifika (parmak izi ile)
 
@@ -413,8 +416,10 @@ yeniden oluşturulur.
 | Zamanlanmış görev | Silinip yeniden oluşturulur. |
 | Kurulum ve çalışma klasörü | Varsa olduğu gibi kalır; izinleri değiştirilmez. |
 
-Güncelleme sırasında çalışan agent durdurulur. Script önce görevi siler, sonra bu agent'a ait `java.exe`
-süreçlerini sonlandırır, sonra `agent.jar`'ı indirir ve görevi yeniden kaydeder.
+Güncelleme sırasında çalışan agent durdurulur. Script eski görevi silmez, devre dışı bırakır. Sonra bu agent'a
+ait `java.exe` süreçlerini sonlandırır, `agent.jar`'ı indirir ve görevi aynı adla yerinde yeniden kaydeder.
+Kayıt ya da aradaki bir adım başarısız olursa eski görev yeniden etkinleştirilip başlatılır, kurulum hata
+mesajıyla durur ve `Kurulum tamamlandi` yazılmaz.
 
 ### 7.1.1 Mevcut görevler ve süreçler
 
@@ -427,7 +432,8 @@ adla ikinci görev eklenemez. Diğer görevlerde varsayılan Hayır'dır; görev
 `-NonInteractive` ile kendi görevi sormadan yenilenir, diğerlerine dokunulmaz. `-ReplaceExistingTask` yalnızca
 komutunda `agent.jar` ile `-name build-01` ya da `/computer/build-01/` geçen, yani bu node'a ait olduğu anlaşılan
 görevleri siler. Yedekleme gibi yalnızca adında `jenkins` geçen görevler etkileşimsiz modda hiçbir zaman silinmez.
-Görev silmek java süreçlerini durdurmaz; süreç kararı aşağıdaki kontrolde ayrıca verilir.
+Silinmesi onaylanan görevler önce devre dışı bırakılır, yeni görev kaydedildikten sonra kaldırılır. Görevi
+durdurmak java süreçlerini durdurmaz; süreç kararı aşağıdaki kontrolde ayrıca verilir.
 
 Görevden bağımsız çalışan java süreçleri de taranır. Komut satırında `agent.jar` ile birlikte `-name build-01`
 ya da `/computer/build-01/` geçen süreçler bu node'a ait sayılır. Bu kurulumun `agent.jar` dosyasını kullanan
@@ -437,22 +443,23 @@ kalırsa Jenkins aynı node için ikinci bağlantıyı reddeder.
 
 ### 7.1.2 WebSocket ön kontrolü
 
-Görev kaydedilmeden hemen önce script `<JenkinsUrl>/wsagents/` adresine, agent'ın göndereceği başlıklarla
+Secret alındıktan hemen sonra (6/8) script `<JenkinsUrl>/wsagents/` adresine, agent'ın göndereceği başlıklarla
 (`Node-Name`, `Secret`, `X-Remoting-Capability`) bir WebSocket isteği atar. Seçilen sertifika modu aynen
 kullanılır: sabitlenmiş parmak izi ya da kapalı kontrol. Secret ekrana ve loga yazılmaz.
 
 101 dönerse bağlantı hemen kapatılır. Jenkins kanal kurulumunu bitiremediği için node online görünmez; Jenkins
-logunda kısa bir bağlantı hatası kaydı kalabilir. Ön kontrol eski agent durdurulduktan sonra yapılır, bağlı bir
-agent'ı düşürmez. Başka bir agent hâlâ bağlıysa Jenkins 403 döner ve ekrandaki uyarı bu ihtimali de söyler.
+logunda kısa bir bağlantı hatası kaydı kalabilir. Ön kontrol eski agent henüz çalışırken yapılır ve bağlı bir
+agent'ı düşürmez. Node zaten bağlıysa Jenkins 403 döner. Bu yüzden 403 geldiğinde bu makinede node için çalışan
+bir java süreci varsa script secret'in yanlış olduğunu söylemez; secret o an doğrulanamaz, kurulum devam eder.
 
 | Sonuç | Anlamı |
 | --- | --- |
 | 101 | WebSocket yolu çalışıyor. |
-| 401, 403 | Secret ya da node adı yanlış, veya bu node'a başka bir agent bağlı. |
-| 400, 404, 502 ya da HTML sayfası | Proxy WebSocket'i geçirmiyor (`Upgrade` ve `Connection` başlıkları iletilmeli) ya da URL yanlış. 404 node'un Jenkins'te tanımlı olmadığını da gösterebilir. |
+| 401, 403 | Secret ya da node adı yanlış, ya da bu node başka bir makineden zaten bağlı. Çalışan yerel agent yoksa `Node adi ve secret yeniden girilsin mi?` sorulur; Evet ad ve secret'i yeniden sorar (en fazla 3 kez), Hayır doğrulamadan devam eder. `-NonInteractive` ile kurulum durur. |
+| 400, 404, 502 ya da HTML sayfası | Proxy WebSocket'i geçirmiyor (`Upgrade` ve `Connection` başlıkları iletilmeli) ya da URL yanlış. 404 node'un Jenkins'te tanımlı olmadığını da gösterebilir. Uyarı yazılır ve `Yine de devam edilsin mi?` sorulur; `-NonInteractive` ile sormadan devam edilir. |
 | 101 ama `X-Remoting-Capability` yok | Araya giren proxy başlıkları siliyor. Sahada görülen `Did not receive X-Remoting-Capability header` hatasının sebebi budur. |
 
-Ön kontrol başarısız olsa da kurulum geri alınmaz, uyarı yazılır ve devam eder. Script art arda çalıştırılabilir:
+Ön kontrol hiçbir şeyi değiştirmez. Script art arda çalıştırılabilir:
 görev yenisiyle değiştirilir, aynı sertifika sabitliyse yeniden sorulmaz, truststore baştan yazılır.
 
 ### 7.2 Güncelleme komutu
@@ -463,9 +470,9 @@ görev yenisiyle değiştirilir, aynı sertifika sabitliyse yeniden sorulmaz, tr
 
 Secret değişmediyse `-Secret` vermeden `-NonInteractive -Force` yeterlidir.
 
-Önemli: Script, mevcut agent'ı 5/8 adımının sonunda durdurur ve görevi siler. Bundan sonra (6/8, 7/8, 8/8)
-bir hata çıkarsa agent kapalı ve görev silinmiş kalır. Hatayı düzeltip aynı komutu tekrar çalıştırmak yeterlidir.
-5/8'e kadar olan hatalar (hesap, klasör, sertifika, Java) mevcut agent'a dokunmaz.
+Önemli: Script mevcut agent'a ya da göreve ancak 7/8 adımındaki onaydan sonra dokunur; sertifika dosyası da o zaman yazılır. Klasör ve Java hazırlığı daha önce yapılabilir. Ondan önceki hatalar (adres, hesap,
+secret, sertifika, Java) agent'ı ve görevi olduğu gibi bırakır. 8/8 adımında bir hata çıkarsa eski görev yeniden
+etkinleştirilip başlatılır. Hatayı düzeltip aynı komutu tekrar çalıştırmak yeterlidir.
 
 ### 7.3 Hesap değiştirme
 

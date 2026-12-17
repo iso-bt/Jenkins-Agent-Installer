@@ -238,23 +238,32 @@ Assert-True 'gorev: jenkins adli'       { Test-IsJenkinsTask (New-FakeTask 'Jenk
 Assert-True 'gorev: ilgisiz'            { -not (Test-IsJenkinsTask (New-FakeTask 'Yedek' 'robocopy.exe' 'C:\a D:\b')) }
 Assert-True 'gorev komutu maskeli'      { (Get-TaskCommandText (New-FakeTask 'Eski' 'java.exe' ('-jar agent.jar -secret ' + ('ef' * 32)))) -eq 'java.exe -jar agent.jar -secret ***' }
 
-# Gorev karari (sahte Task Scheduler): ardisik iki calistirmada kendi gorevi degisir, yabanci kalir
+# Gorev karari (sahte Task Scheduler): onaylanan gorev silinmez, devre disi birakilip doner
 function Get-ScheduledTask { $script:FakeTasks }
 function Stop-ScheduledTask { }
-function Unregister-ScheduledTask([string] $TaskPath, [string] $TaskName) { $script:Removed += $TaskName; $script:FakeTasks = @($script:FakeTasks | Where-Object { $_.TaskName -ne $TaskName }) }
-function Invoke-TaskCheck { $script:Removed = @(); try { Resolve-ExistingAgentTask 'JenkinsAgent-build-01' 'build-01' 6>$null; return 'OK' } catch { return 'THROW' } }
-$NonInteractive = $true; $Force = $false; $ReplaceExistingTask = $false
-foreach ($run in 1, 2) {
-    $script:FakeTasks = @((New-FakeTask 'JenkinsAgent-build-01' 'powershell.exe' '-File C:\jenkins-agent\start-agent.ps1'), (New-FakeTask 'Jenkins Eski' 'java.exe' '-jar D:\agent.jar -name build-01'), (New-FakeTask 'Jenkins Yedek' 'robocopy.exe' 'D:\jenkins E:\yedek'), (New-FakeTask 'Baska Node' 'java.exe' '-jar D:\agent.jar -name build-02'), (New-FakeTask 'JenkinsAgent-diger' 'powershell.exe' '-File x'))
-    Assert-True "NI calistirma $run kendi gorevi" { ((Invoke-TaskCheck) -eq 'OK') -and (($script:Removed -join ',') -eq 'JenkinsAgent-build-01') }
+function Disable-ScheduledTask([string] $TaskPath, [string] $TaskName) { $script:Disabled += $TaskName }
+function Unregister-ScheduledTask([string] $TaskPath, [string] $TaskName) { $script:Removed += $TaskName }
+function Invoke-TaskCheck {
+    $script:Disabled = @(); $script:Removed = @()
+    try { $script:Returned = @(Resolve-ExistingAgentTask 'JenkinsAgent-build-01' 'build-01' 6>$null); return 'OK' } catch { return 'THROW' }
 }
+$NonInteractive = $true; $Force = $false; $ReplaceExistingTask = $false
+$ownTask = New-FakeTask 'JenkinsAgent-build-01' 'powershell.exe' '-File C:\jenkins-agent\start-agent.ps1'
+$otherTasks = @((New-FakeTask 'Jenkins Eski' 'java.exe' '-jar D:\agent.jar -name build-01'), (New-FakeTask 'Jenkins Yedek' 'robocopy.exe' 'D:\jenkins E:\yedek'), (New-FakeTask 'Baska Node' 'java.exe' '-jar D:\agent.jar -name build-02'), (New-FakeTask 'JenkinsAgent-diger' 'powershell.exe' '-File x'))
+$script:FakeTasks = @($ownTask) + $otherTasks
+Assert-True 'NI karar goreve dokunmaz' { ((Invoke-TaskCheck) -eq 'OK') -and (($script:Returned.TaskName -join ',') -eq 'JenkinsAgent-build-01') -and $script:Disabled.Count -eq 0 -and $script:Removed.Count -eq 0 }
+Disable-ReplacedTask $script:Returned 6>$null
+Assert-True 'onaydan sonra devre disi, silinmez' { (($script:Disabled -join ',') -eq 'JenkinsAgent-build-01') -and $script:Removed.Count -eq 0 }
 $ReplaceExistingTask = $true
-Assert-True 'NI ReplaceExistingTask sadece bu node' { ((Invoke-TaskCheck) -eq 'OK') -and (($script:Removed -join ',') -eq 'Jenkins Eski') -and (@($script:FakeTasks).Count -eq 3) }
+$script:FakeTasks = $otherTasks
+Assert-True 'NI ReplaceExistingTask sadece bu node' { ((Invoke-TaskCheck) -eq 'OK') -and (($script:Returned.TaskName -join ',') -eq 'Jenkins Eski') }
+Remove-ReplacedTask @($ownTask, $otherTasks[0]) 'JenkinsAgent-build-01' 6>$null
+Assert-True 'kayittan sonra sadece yabanci silinir' { ($script:Removed -join ',') -eq 'Jenkins Eski' }
 $ReplaceExistingTask = $false; $NonInteractive = $false
 function Read-Host { 'h' }
 $script:FakeTasks = @(New-FakeTask 'JenkinsAgent-build-01' 'powershell.exe' 'x')
-Assert-True 'kendi gorevi reddedilirse dur' { (Invoke-TaskCheck) -eq 'THROW' }
-Remove-Item function:Read-Host, function:Get-ScheduledTask, function:Stop-ScheduledTask, function:Unregister-ScheduledTask
+Assert-True 'kendi gorevi reddedilirse dur' { ((Invoke-TaskCheck) -eq 'THROW') -and $script:Disabled.Count -eq 0 }
+Remove-Item function:Read-Host, function:Get-ScheduledTask, function:Stop-ScheduledTask, function:Disable-ScheduledTask, function:Unregister-ScheduledTask
 $NonInteractive = $false
 
 # WebSocket on kontrolu
@@ -311,6 +320,123 @@ try {
 } finally {
     Remove-Item -LiteralPath $storeDir -Recurse -Force
 }
+
+# Gorev hesabi: ad normallestirme ve erken parola dogrulamasi (LogonUser sahte)
+Assert-True 'hesap .\ yerel'          { (Resolve-AccountName '.\svc.jenkins') -eq "$env:COMPUTERNAME\svc.jenkins" }
+Assert-True 'hesap DOMAIN\ korunur'   { (Resolve-AccountName 'CORP\svc.jenkins') -eq 'CORP\svc.jenkins' }
+Assert-True 'hesap oneksiz bulunur'   { (Resolve-AccountName $env:USERNAME) -like "*\$env:USERNAME" }
+Assert-Throws 'hesap bilinmiyor'      { Resolve-AccountName ('yok-' + [guid]::NewGuid().ToString('N').Substring(0, 12)) }
+$bogusPassword = New-Object Security.SecureString
+'x'.ToCharArray() | ForEach-Object { $bogusPassword.AppendChar($_) }
+Assert-True 'LogonUser yanlis parola 1326' { (Get-LogonError (New-Object pscredential(("$env:COMPUTERNAME\yok-" + [guid]::NewGuid().ToString('N').Substring(0, 12)), $bogusPassword))) -eq 1326 }
+Assert-True 'ipucu yanlis parola'     { (Get-TaskErrorHint 'HRESULT 0x8007052e,Register-ScheduledTask') -match 'parola' }
+Assert-True 'ipucu batch hakki'       { (Get-TaskErrorHint 'HRESULT 0x80070569') -match 'batch job' }
+$svcPassword = New-Object Security.SecureString
+'yanlis'.ToCharArray() | ForEach-Object { $svcPassword.AppendChar($_) }
+$svcCred = New-Object pscredential("$env:COMPUTERNAME\svc.test", $svcPassword)
+function Invoke-CredentialCheck([int[]] $Codes, [bool] $Interactive) {
+    # Get-LogonError sirayla verilen kodlari doner; Get-Credential cagri sayisi $script:Prompted'da.
+    $script:Codes = $Codes; $script:Tried = 0; $script:Prompted = 0
+    & {
+        $NonInteractive = -not $Interactive; $RunAs = $null; $RunAsCredential = $null
+        if ($Interactive) { $RunAs = 'CORP\svc.test' } else { $RunAsCredential = $svcCred }
+        function Get-LogonError { $code = $script:Codes[$script:Tried]; $script:Tried++; return $code }
+        function Get-Credential { $script:Prompted++; return New-Object pscredential('CORP\svc.test', $svcPassword) }
+        try { $c = Read-RunAsCredential 6>$null; return "OK:$($c.UserName)" } catch { return 'THROW' }
+    }
+}
+Assert-True 'NI yanlis parola hata'      { ((Invoke-CredentialCheck @(1326) $false) -eq 'THROW') -and $script:Tried -eq 1 }
+Assert-True 'NI dogru parola'            { (Invoke-CredentialCheck @(0) $false) -eq "OK:$env:COMPUTERNAME\svc.test" }
+Assert-True 'batch hakki yok, devam'     { (Invoke-CredentialCheck @(1385) $false) -eq "OK:$env:COMPUTERNAME\svc.test" }
+Assert-True 'kilitli hesap hata'         { (Invoke-CredentialCheck @(1909) $false) -eq 'THROW' }
+Assert-True 'yanlis parola tekrar sorar' { ((Invoke-CredentialCheck @(1326, 0) $true) -eq 'OK:CORP\svc.test') -and $script:Prompted -eq 2 }
+Assert-True 'deneme siniri'              { ((Invoke-CredentialCheck @(1326, 1326, 1326, 0) $true) -eq 'THROW') -and $script:Prompted -eq 3 }
+
+# Kurulum akisi (sahte Task Scheduler): kayit basarisizsa eski gorev korunur, "tamamlandi" basilmaz
+$flowDir = Join-Path $env:TEMP ('jat-' + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $flowDir | Out-Null
+function Get-FlowLog { (@($InstallLog.Pending) + @(Get-Content -LiteralPath (Join-Path $flowDir 'install.log') -ErrorAction SilentlyContinue)) -join "`n" }
+function Invoke-InstallFlow([string] $RegisterError, $Credential, [int] $LogonCode = 0, [string[]] $Answers = @()) {
+    $script:Calls = @()
+    $InstallLog.Path = $null; $InstallLog.Pending.Clear()
+    Remove-Item -LiteralPath (Join-Path $flowDir 'install.log') -ErrorAction SilentlyContinue
+    $script:FakeTasks = @([pscustomobject]@{ TaskName = 'JenkinsAgent-build-01'; TaskPath = '\'; State = 'Running'; Actions = @([pscustomobject]@{ Execute = 'powershell.exe'; Arguments = '-File C:\jenkins-agent\start-agent.ps1' }) })
+    & {
+        $JenkinsUrl = 'http://jenkins.example.com/'; $AgentName = 'build-01'; $InstallDir = $flowDir; $WorkDir = $flowDir
+        $NonInteractive = ($Answers.Count -eq 0); $Force = $false; $ReplaceExistingTask = $false; $RunAs = $null; $RunAsCredential = $Credential
+        $script:Answers = $Answers; $script:Asked = 0
+        function Read-Host { $answer = $script:Answers[$script:Asked]; $script:Asked++; return $answer }
+        function Write-Host { }
+        function Get-LogonError { $LogonCode }
+        function Get-AccountIdentity { $null }
+        function Initialize-Directory { }
+        function Get-JavaExe { 'C:\java\bin\java.exe' }
+        function Stop-ExistingAgentProcess { $script:Calls += 'stop-java' }
+        function Set-TrustStore { }
+        function Save-AgentJar { }
+        function Read-SecretValue { 'S3CR3T-DEGER' }
+        function Write-SecretFile { }
+        function Set-RestrictedAcl { }
+        function Test-AgentWebSocket { @{ Ok = $true; Code = 101; Message = 'WebSocket on kontrolu basarili (101).' } }
+        function New-LockedFile { }
+        function Show-TaskStatus { }
+        function Get-ScheduledTask { $script:FakeTasks }
+        function Stop-ScheduledTask { }
+        function Disable-ScheduledTask([string] $TaskPath, [string] $TaskName) { $script:Calls += "disable:$TaskName" }
+        function Enable-ScheduledTask([string] $TaskPath, [string] $TaskName) { $script:Calls += "enable:$TaskName" }
+        function Start-ScheduledTask([string] $TaskPath, [string] $TaskName) { $script:Calls += "start:$TaskName" }
+        function Unregister-ScheduledTask([string] $TaskPath, [string] $TaskName) { $script:Calls += "unregister:$TaskName" }
+        function Register-ScheduledTask {
+            if ($RegisterError) { throw $RegisterError }
+            $script:Calls += 'register'
+        }
+        try { Invoke-Install 6>$null; return 'OK' } catch { return "THROW:$($_.Exception.Message)" }
+    }
+}
+try {
+    $regFail = Invoke-InstallFlow 'The user name or password is incorrect. (HRESULT 0x8007052e)'
+    Assert-True 'kayit hatasi kurulumu durdurur' { $regFail -like 'THROW:Zamanlanmis gorev kaydedilemedi*' }
+    Assert-True 'kayit hatasinda tamamlandi yok'  { (Get-FlowLog) -notmatch 'tamamlandi' }
+    Assert-True 'kayit hatasinda eski gorev kalir' { (-not ($script:Calls -match '^unregister')) -and ($script:Calls -contains 'enable:JenkinsAgent-build-01') -and ($script:Calls -contains 'start:JenkinsAgent-build-01') }
+    $ok = Invoke-InstallFlow ''
+    Assert-True 'SYSTEM kurulum tamamlanir'     { ($ok -eq 'OK') -and ((Get-FlowLog) -match 'Kurulum tamamlandi') }
+    Assert-True 'install.log ozet var, secret yok' { ((Get-FlowLog) -match 'yerinde degistirilecek') -and ((Get-FlowLog) -notmatch 'S3CR3T') }
+    Assert-True 'basarida eski gorev yerinde degisir' { (($script:Calls -join ',') -eq 'disable:JenkinsAgent-build-01,stop-java,register,start:JenkinsAgent-build-01') }
+    $early = Invoke-InstallFlow '' $svcCred 1326
+    Assert-True 'yanlis parola goreve dokunmadan durur' { ($early -like 'THROW:Gorev hesabi dogrulanamadi*') -and $script:Calls.Count -eq 0 -and ((Get-FlowLog) -notmatch 'tamamlandi') }
+    # Etkilesimli: hesap (SYSTEM), kendi gorevi (evet), ozet onayina 'h'
+    $declined = Invoke-InstallFlow '' $null 0 @('', '', 'h')
+    Assert-True 'ozet reddedilirse degisiklik yok' { ($declined -like 'THROW:Kurulum iptal edildi*') -and $script:Calls.Count -eq 0 -and $script:Asked -eq 3 }
+} finally {
+    Remove-Item -LiteralPath $flowDir -Recurse -Force
+    $InstallLog.Path = $null; $InstallLog.Pending.Clear()
+}
+
+# Node adi ve secret: WebSocket sonucu alindigi anda yorumlanir
+function Invoke-NodeCheck([int[]] $Codes, [bool] $Interactive, [bool] $AgentRunning = $false, [string[]] $Answers = @()) {
+    $script:Codes = $Codes; $script:Tried = 0; $script:Answers = $Answers; $script:Asked = 0
+    & {
+        $NonInteractive = -not $Interactive; $Force = $false; $Secret = 'ilk'; $AgentName = $null
+        function Write-Host { }
+        function Read-Host { $answer = $script:Answers[$script:Asked]; $script:Asked++; return $answer }
+        function ConvertTo-PlainText { 'yeni' }
+        function Test-IsNodeAgentRunning { $AgentRunning }
+        function Test-AgentWebSocket([string] $Url, [string] $Name, [string] $SecretText) {
+            $code = $script:Codes[$script:Tried]; $script:Tried++
+            @{ Ok = ($code -eq 101); Code = $code; Message = "kod $code" }
+        }
+        try { $r = Read-CheckedNodeSecret -Url 'http://j/' -Name 'build-01' -SecretPath 'C:\yok\secret.txt' -Trust @{ Mode = 'Windows' }; return "$($r.Name)|$($r.Secret)" } catch { return 'THROW' }
+    }
+}
+Assert-True 'ws 101 devam'                 { (Invoke-NodeCheck @(101) $false) -eq 'build-01|ilk' }
+Assert-True 'NI 403 hata'                  { (Invoke-NodeCheck @(403) $false) -eq 'THROW' }
+Assert-True '403 ad ve secret tekrar sorar' { ((Invoke-NodeCheck @(403, 101) $true $false @('', 'build-02', 's')) -eq 'build-02|yeni') -and $script:Tried -eq 2 }
+Assert-True '403 deneme siniri'            { ((Invoke-NodeCheck @(403, 403, 403, 101) $true $false @('', 'a', 's', '', 'b', 's')) -eq 'THROW') -and $script:Tried -eq 3 }
+Assert-True '403 hayir: dogrulamadan devam' { ((Invoke-NodeCheck @(403) $true $false @('h')) -eq 'build-01|ilk') -and $script:Tried -eq 1 }
+Assert-True '403 + calisan agent secret yanlis demez' { (Invoke-NodeCheck @(403) $false $true) -eq 'build-01|ilk' }
+Assert-True 'NI proxy 502 uyarip devam'    { (Invoke-NodeCheck @(502) $false) -eq 'build-01|ilk' }
+Assert-True 'proxy 404 hayir derse dur'    { (Invoke-NodeCheck @(404) $true $false @('h')) -eq 'THROW' }
+Assert-True 'NI gecersiz ad hata'          { $NonInteractive = $true; $AgentName = 'a b'; try { Read-AgentName 6>$null; $false } catch { $true } }
 
 # Ana script: parse, BOM yok (irm | iex bozulur), sadece ASCII
 $scriptPath = Join-Path $PSScriptRoot '..\Install-JenkinsAgent.ps1'

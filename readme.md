@@ -140,9 +140,9 @@ dosyası varsa `-NonInteractive` ile mevcut dosya kullanılır.
 | 3/8 | Kurulum ve çalışma klasörü | Sadece sorulur. Sertifika güvenilmiyorsa menü bu adımda açılır |
 | 4/8 | Görev hesabı | `SYSTEM` veya kullanıcı hesabı (parola sorulur). Klasörler yoksa bu adımda oluşturulur |
 | 5/8 | Java | Aşağıya bakın |
-| 6/8 | `agent.jar` | `<JenkinsUrl>/jnlpJars/agent.jar` adresinden indirilir; dosya varsa güncelleme sorulur. Sabitleme seçildiyse `truststore.p12` bu adımda yazılır |
-| 7/8 | Secret | Ekranda gösterilmeden sorulur; dosya zaten varsa mevcut dosya kullanılabilir |
-| 8/8 | Zamanlanmış görev | Görev oluşturulup başlatılır, durumu gösterilir |
+| 6/8 | Secret ve bağlantı kontrolü | Ekranda gösterilmeden sorulur; dosya zaten varsa mevcut dosya kullanılabilir. Hemen ardından WebSocket ön kontrolü yapılır; 401/403'te ad ve secret yeniden sorulur ya da doğrulamadan devam edilebilir |
+| 7/8 | Özet | Yapılacaklar listelenir ve tek onay alınır; `-NonInteractive` ile sorulmaz. Göreve, agent sürecine ya da sertifika dosyasına onaydan sonra dokunulur; klasör ile Java hazırlığı önce yapılabilir |
+| 8/8 | Kurulum | Eski görev devre dışı bırakılır, `agent.jar`, truststore ve wrapper yazılır, görev kaydedilip başlatılır. Hata olursa eski görev geri açılır |
 
 ### Java seçenekleri
 
@@ -165,7 +165,7 @@ başlamaz ve agent kapanırsa en geç bir dakika içinde tekrar başlar.
 
 Loglar:
 
-`<InstallDir>\agent.log`: wrapper'ın başlatma/çıkış kayıtları. 1 MB'ı geçince son 200 satır tutulur. `<WorkDir>\remoting\logs`: agent'ın kendi logları.
+`<InstallDir>\install.log`: kurulumun ekran çıktısı (secret ve parola yazılmaz, 10 MB sınırlı). `<InstallDir>\agent.log`: wrapper'ın başlatma/çıkış kayıtları. 1 MB'ı geçince son 200 satır tutulur. `<WorkDir>\remoting\logs`: agent'ın kendi logları.
 
 Java'nın konsol çıktısı `<InstallDir>\agent-java.log` dosyasına yazılır. Dosya 10 MB'ı geçince
 `.1` uzantısıyla saklanır, yani en fazla yaklaşık 20 MB yer kaplar.
